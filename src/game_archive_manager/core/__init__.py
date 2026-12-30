@@ -1,0 +1,1 @@
+"""Shared application interfaces and services."""

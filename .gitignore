@@ -1,0 +1,20 @@
+# Local environments and generated Python/test state.
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+*.log
+.coverage
+htmlcov/
+
+# Local/disposable library databases and SQLite sidecars are never source.
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
