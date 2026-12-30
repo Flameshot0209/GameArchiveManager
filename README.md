@@ -9,7 +9,7 @@ GAM source and project-owned assets are licensed under GNU GPL version 3 only (s
 Third-party libraries and software retain their own licenses. No game images, BIOS files,
 user libraries, signing private keys, or development-machine data are distributed here.
 
-Reviewed development source commit: 8d8dc29176571960a0677a54eedd922523002c88
+Reviewed development source commit: b2310b5dc8962441780964b4793615cb22ef990b
 
 ## Development
 

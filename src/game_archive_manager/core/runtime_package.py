@@ -25,9 +25,9 @@ from .runtime_root import RuntimeConfig, RuntimeRoot, _directory, _read_marker, 
 from .runtime_workload_gate import RuntimeWorkloadGate
 
 _DEV = {"development_mode": True, "confirmed": True}
-_PINS = {"game_archive_manager": "0.1.1", "pyside6": "6.12.0",
-         "pyside6_addons": "6.12.0", "pyside6_essentials": "6.12.0", "shiboken6": "6.12.0",
-         "pyside6_webengine": "6.12.0.140", "pyside6_pdf": "6.12.0.140",
+_PINS = {"game_archive_manager": "0.1.1", "pyside6": "6.12.1",
+         "pyside6_addons": "6.12.1", "pyside6_essentials": "6.12.1", "shiboken6": "6.12.1",
+         "pyside6_webengine": "6.12.1.140", "pyside6_pdf": "6.12.1.140",
          "cryptography": "51.0.1", "cffi": "2.1.1", "pycparser": "3.12"}
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
