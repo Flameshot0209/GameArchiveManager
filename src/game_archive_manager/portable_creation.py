@@ -89,7 +89,7 @@ class PortableCreationPanel(QWidget):
             window.portable_creation_request = CreationRequest(path, self.clone.isChecked())
             self.cancel.setEnabled(True)
             self.create.setEnabled(False)
-            self.status.setText("Creation will start when GAM closes. If work is active, finish stopping it and close GAM again.")
+            self.status.setText("Creation will start when GAM closes. If work is active, GAM will ask before stopping safely.")
             window.statusBar().showMessage(self.status.text())
             QTimer.singleShot(0, window.close)
         except (OSError, ValueError) as exc:

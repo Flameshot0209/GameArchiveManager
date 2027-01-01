@@ -296,6 +296,15 @@ def test_application_artwork_queue_independent_of_destination(tmp_path, monkeypa
         assert isinstance(viewer, ApplicationArtworkReviewPanel)
         assert "DEVELOPMENT" not in viewer.windowTitle()
         assert viewer.retrieve_all.isEnabled()
+        from game_archive_manager.library.artwork_report import ArtworkReportDialog
+        snapshots = []
+        with monkeypatch.context() as patch:
+            patch.setattr(ArtworkReportDialog, "exec", lambda dialog: snapshots.append(dialog.rows))
+            patch.setattr(session.cache, "load", lambda *a: pytest.fail("report decoded cached artwork"))
+            viewer.retrieval_report.click()
+            assert snapshots[0][0].version_id == first
+            assert snapshots[0][0].state == "Complete"
+            assert viewer._queue([first]) == 0
         panel._poll_application_acquisition()  # establish baseline completion evidence
         second = library.list_versions(library.create_game("Synthetic Second", "PS2"))[0]["id"]
         loads = []
@@ -656,3 +665,60 @@ def test_completed_independent_acquisition_catalog_removal_and_restoration(tmp_p
     with AcquisitionSession(layout=layout,**params) as session:
         assert session.relocation_issues==[]
         assert session.pipeline.jobs()==(job,)
+
+def test_close_active_artwork_cancel_then_finish_and_resume(tmp_path, qtbot, monkeypatch):
+    from threading import Event
+    from PySide6.QtWidgets import QMessageBox
+    from game_archive_manager.app import MainWindow
+    from game_archive_manager import application_startup
+    root = tmp_path / "portable"; root.mkdir()
+    layout = ApplicationLayout.portable(root, create=True)
+    application_startup.initialize_library(layout)
+    library = LibraryDatabase(layout.library_database())
+    for title in ("First", "Second"):
+        library.create_game(title, "PS2")
+    entered, release = Event(), Event()
+    calls = []
+    class Provider(FixtureCovers):
+        def candidates(self, query):
+            calls.append(query.title)
+            entered.set()
+            assert release.wait(5)
+            return super().candidates(query)
+    params = dict(destination=None, releases=(), access_rules=(),
+        artwork_resolver=ArtworkResolver([Provider()], lambda url, **kw: _png()),
+        may_use_artwork=lambda _: True, max_download_bytes=4096, max_extracted_bytes=4096,
+        auto_artwork=True)
+    monkeypatch.setattr(application_startup, "read_application_profile", lambda _: dict(params))
+    with application_startup.open_session(layout, automatic_artwork=True) as session:
+        window = MainWindow(application_acquisition_session=session)
+        window.show()
+        try:
+            qtbot.waitUntil(entered.is_set, timeout=4000)
+            monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Cancel)
+            assert not window.close()
+            assert not session.shutdown_requested
+            assert window.isVisible()
+            monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+            assert not window.close()
+            assert session.shutdown_requested
+            assert window.isVisible()
+            release.set()
+            qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
+        finally:
+            release.set()
+            if window.isVisible():
+                window.close()
+    assert len(calls) == 1
+    with AcquisitionSession(layout=layout, **params) as session:
+        assert sorted(j.state for j in session.artwork_pipeline.jobs()) == ["complete", "pending"]
+        session.artwork_pipeline.set_stage_paused("artwork", True)
+    with application_startup.open_session(layout, automatic_artwork=True) as session:
+        assert session.artwork_pipeline.paused_stages() == ()
+        window = MainWindow(application_acquisition_session=session)
+        window.show()
+        try:
+            qtbot.waitUntil(lambda: all(j.state == "complete" for j in session.artwork_pipeline.jobs()), timeout=5000)
+            assert len(calls) == 2
+        finally:
+            window.close()

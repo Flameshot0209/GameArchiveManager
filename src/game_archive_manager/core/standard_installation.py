@@ -146,6 +146,39 @@ def _plan_standard_application_removal(root):
     return files, dirs
 
 
+def _retire_empty_sessions(root):
+    """Retire only empty, recognizable bootstrap-session directories.
+
+    Windows may recreate its empty cache tree after the isolated Python
+    temporary directory cleanup. Never remove files or traverse unfamiliar
+    directories, junctions, or links. The caller holds the package lease.
+    """
+    allowed={(),("Microsoft",),("Microsoft","Windows"),("Microsoft","Windows","Caches")}
+    for child in root.iterdir():
+        if not re.fullmatch(r"[.]gam-session-[a-z0-9_]{8}",child.name):
+            continue
+        try:
+            pending=[(child,())]
+            removable=[]
+            while pending:
+                directory,relative=pending.pop()
+                if relative not in allowed:
+                    raise ValueError("Unrecognized session content")
+                directory=check_path(directory)
+                removable.append(directory)
+                for member in directory.iterdir():
+                    candidate=(*relative,member.name)
+                    if candidate not in allowed:
+                        raise ValueError("Unrecognized session content")
+                    pending.append((member,candidate))
+            # No deletion unless the full tree matched. rmdir cannot delete a
+            # concurrently created file, even after this preflight.
+            for directory in reversed(removable):
+                check_path(directory).rmdir()
+        except (OSError,ValueError):
+            continue
+
+
 def _remove_standard_application_locked(root, files, dirs):
     # Remove the native launcher last among files; preserve the receipt for
     # audit/retry and never recursively remove unrecognized content.
@@ -156,6 +189,7 @@ def _remove_standard_application_locked(root, files, dirs):
         file.unlink()
     for name in sorted(dirs, key=lambda v: (v.count("/"), v), reverse=True):
         check_path(root / name).rmdir()
+    _retire_empty_sessions(root)
     return tuple(sorted(p.name for p in root.iterdir()
                         if p.name not in {_RECEIPT, "GAM-use.lock"}))
 
@@ -171,6 +205,7 @@ def finish_standard_removal(root):
         _read_receipt(root)
         if any((root / name).exists() or (root / name).is_symlink() for name in _COMPONENTS):
             raise ValueError("Application removal has not completed")
+        _retire_empty_sessions(root)
         if {p.name for p in root.iterdir()} != {_RECEIPT, "GAM-use.lock"}:
             return False
         receipt = check_path(root / _RECEIPT, file=True)

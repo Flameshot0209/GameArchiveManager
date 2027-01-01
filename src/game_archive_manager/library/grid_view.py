@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 from .front_cover_art import FrontCoverArt
 from .tile_view import MasterLibraryTiles
 from .console_aliases import matches_search
-from .library_filters import matches_record_filters
+from .library_filters import matches_record_filters, facets
 from .filter_button import FilterButton
 
 
@@ -103,6 +103,10 @@ class MasterLibraryGrid(QWidget):
         self.tree.setAccessibleName("Master Library games and console versions")
         header = self.tree.header()
         header.setStretchLastSection(False)
+        # Qt otherwise measures up to 1000 rows per column on each reparent,
+        # resize and tab switch. Keep the identical delegates and resize mode,
+        # while bounding the sample to avoid repeated full-catalog chip sizing.
+        header.setResizeContentsPrecision(128)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column in range(1, len(HEADERS)):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
@@ -179,9 +183,11 @@ class MasterLibraryGrid(QWidget):
         self.filters.set_records(games)
         self.tiles.set_library(games, artwork)
         total_versions = 0
+        rows = []
         for game in games:
             total_versions += len(game.get('versions') or [])
-            self.tree.addTopLevelItem(self._make_game_row(game))
+            rows.append(self._make_game_row(game))
+        self.tree.addTopLevelItems(rows)
         from .grid_theme import decorate_library_rows
         decorate_library_rows(self.tree)
         self._refresh_covers()
@@ -200,6 +206,9 @@ class MasterLibraryGrid(QWidget):
             title, preferred or "—", summary, str(total_copies), str(len(versions)),
             ", ".join(game.get("collections") or []),
         ])
+        # A long collection list can exceed the bounded autosizing sample.
+        # Retain the complete text and expose it without widening every row.
+        parent.setToolTip(5, parent.text(5))
         parent.setData(0, Qt.ItemDataRole.UserRole, game.get("id"))
         preferred_ids = [v.get("id") for v in versions if v.get("is_preferred") is True]
         # Never guess an edition from the console label or first row.
@@ -249,7 +258,8 @@ class MasterLibraryGrid(QWidget):
         expanded=old_root is not None and old_root.isExpanded()
         scroll=self.tree.verticalScrollBar().value()
         self._front_covers.replace_versions(old_ids|new_ids,front_covers or {})
-        with QSignalBlocker(self.tree):
+        root = None
+        with QSignalBlocker(self.tree), QSignalBlocker(self.tiles):
             if old_root is not None:
                 self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(old_root))
             for vid in old_ids:
@@ -272,9 +282,16 @@ class MasterLibraryGrid(QWidget):
                     if row.data(0,role)==selected:
                         self.tree.setCurrentItem(row)
         self.tree.verticalScrollBar().setValue(scroll)
-        self.tiles.replace_game(gid,record,self._front_covers)
-        self.filters.set_records(self._filter_records.values())
-        self._filter(self.search.text())
+        with QSignalBlocker(self.tiles):
+            tile = self.tiles.replace_game(gid,record,self._front_covers)
+        if old is None or record is None or facets(old)!=facets(record):
+            self.filters.set_records(self._filter_records.values())
+        if root is not None:
+            allowed = matches_record_filters(record, self.filters.selected, self._active_downloads)
+            query = self.search.text().strip().casefold()
+            self._filter_row(root, query, allowed)
+            self.tiles.filter_item(tile, query, allowed)
+
         self.tree.verticalScrollBar().setValue(scroll)
         # Reapply active job display to the new row without losing unrelated progress.
         statuses=dict(self._package_status)
@@ -399,6 +416,16 @@ class MasterLibraryGrid(QWidget):
             self._active_downloads = version_ids
             self._filter(self.search.text())
 
+    def _filter_row(self, parent, query, allowed):
+        fragments = [parent.text(0), parent.text(1)]
+        for child_index in range(parent.childCount()):
+            child = parent.child(child_index)
+            fragments.extend([child.text(0), child.text(1)])
+        visible = allowed and matches_search(query, fragments, parent.data(0, Qt.ItemDataRole.UserRole + 2) or [])
+        parent.setHidden(not visible)
+        if query and visible:
+            parent.setExpanded(True)
+
     def _filter(self, text: str):
         allowed = {gid for gid, record in self._filter_records.items()
                    if matches_record_filters(record, self.filters.selected, self._active_downloads)}
@@ -406,12 +433,4 @@ class MasterLibraryGrid(QWidget):
         query = text.strip().casefold()
         for index in range(self.tree.topLevelItemCount()):
             parent = self.tree.topLevelItem(index)
-            fragments = [parent.text(0), parent.text(1)]
-            for child_index in range(parent.childCount()):
-                child = parent.child(child_index)
-                fragments.extend([child.text(0), child.text(1)])
-            visible = (parent.data(0, Qt.ItemDataRole.UserRole) in allowed and
-                       matches_search(query, fragments, parent.data(0, Qt.ItemDataRole.UserRole + 2) or []))
-            parent.setHidden(not visible)
-            if query and visible:
-                parent.setExpanded(True)
+            self._filter_row(parent, query, parent.data(0, Qt.ItemDataRole.UserRole) in allowed)

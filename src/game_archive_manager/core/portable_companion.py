@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.error import HTTPError
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidSignature
@@ -96,10 +97,31 @@ def verify_companion(envelope, channel, *, current, now=None):
 
 
 def fetch_companion(channel, *, current, opener=None):
-    feed, _, _ = companion_urls(channel, current)
-    with AuthorizedHTTPS(_exact_rules((feed,)), opener=opener).open(feed, max_bytes=32768) as stream:
-        raw = stream.read(32769)
-    return verify_companion(raw, channel, current=current)
+    def exact(version):
+        feed, _, _ = companion_urls(channel, version)
+        with AuthorizedHTTPS(_exact_rules((feed,)), opener=opener).open(feed, max_bytes=32768) as stream:
+            raw = stream.read(32769)
+        return verify_companion(raw, channel, current=version)
+
+    try:
+        return exact(current)
+    except HTTPError as exc:
+        # A bootstrap or retired version may have no public companion. Only
+        # a genuine missing descriptor permits fallback; invalid signatures,
+        # redirects and other transport failures must not be bypassed.
+        if exc.code != 404:
+            exc.close()
+            raise
+        exc.close()
+    with AuthorizedHTTPS(_exact_rules((channel.manifest_url,)), opener=opener).open(
+            channel.manifest_url, max_bytes=32768) as stream:
+        latest = channel.verify(stream.read(32769), current=current, edition="portable")
+    companion = exact(latest.version)
+    if (companion.portable.url != latest.url or companion.portable.size != latest.size
+            or companion.portable.sha256 != latest.sha256
+            or companion.portable.runtime_manifest_sha256 != latest.runtime_manifest_sha256):
+        raise ValueError("Newer companion does not match the authenticated release")
+    return companion
 
 
 def _download(path, url, size, expected_hash, open_asset):
@@ -145,7 +167,10 @@ def create_portable(target, companion, channel, *, current, source=None, confirm
         raise PermissionError("Explicit Portable creation required")
     if type(companion) is not Companion:
         raise ValueError("Authenticated companion required")
-    actual = verify_companion(companion.envelope, channel, current=current)
+    version = companion.portable.version
+    if _version(version) < _version(current):
+        raise ValueError("Portable creation cannot install an older GAM version")
+    actual = verify_companion(companion.envelope, channel, current=version)
     if companion != actual:
         raise ValueError("Companion evidence changed")
     target = Path(target).absolute()
@@ -156,7 +181,7 @@ def create_portable(target, companion, channel, *, current, source=None, confirm
         source = check_path(source)
         if source == target or source in target.parents or target in source.parents:
             raise ValueError("Portable output must be separate from Standard data")
-    feed, package_url, setup_url = companion_urls(channel, current)
+    feed, package_url, setup_url = companion_urls(channel, version)
     # Exact scoped public CDN transport; regular update scope remains unchanged.
     transport = ReleaseChannel(feed, channel.notes_url, channel.public_key,
                               _exact_rules((feed, channel.notes_url, package_url, setup_url)),
@@ -178,7 +203,7 @@ def create_portable(target, companion, channel, *, current, source=None, confirm
             from .library_clone import stage_closed_library_clone
             with stage_closed_library_clone(source, "standard", candidate, "portable", confirmed=True) as clone:
                 clone.publish()
-        verify_payload(candidate, package.runtime_manifest_sha256, expected_edition="portable", expected_version=current)
+        verify_payload(candidate, package.runtime_manifest_sha256, expected_edition="portable", expected_version=version)
         _validate_file(setup, companion.setup_size, companion.setup_sha256)
         if _inventory(candidate) != sealed:
             raise ValueError("Extracted companion runtime changed")

@@ -70,22 +70,68 @@ def test_uninstaller_never_removes_original_or_unknown_data(tmp_path,changed):
     assert source.read_bytes()==b'synthetic tool'
     assert (archive/'game.iso').read_bytes()==b'irreplaceable'
 
-def test_live_tool_copy_in_tab(fixture,monkeypatch):
+
+def _native_panel_probe(root, mode):
+    """Real native tool review/copy; keep the QApplication alive through close."""
     import time
     from PySide6.QtWidgets import QApplication,QMessageBox
     from game_archive_manager.library.tool_discovery_panel import ToolDiscoveryPanel
-    app=QApplication.instance() or QApplication([])
-    layout,source,inventory,entry=fixture
+    app=QApplication([])
+    portable=root/'portable';portable.mkdir()
+    layout=ApplicationLayout.portable(portable,create=True)
+    source_dir=root/'source';source_dir.mkdir()
+    source=source_dir/'makerom.exe';source.write_bytes(b'not an executable')
+    inventory=discover_tools(source_dir,layout.layout_id,confirmed=True)
     panel=ToolDiscoveryPanel(layout)
     panel._record=inventory;panel._render();panel.table.selectRow(0);panel._controls()
-    monkeypatch.setattr(QMessageBox,"question",lambda *a,**k:QMessageBox.StandardButton.Yes)
+    prompts=[]
+    def approve(parent,title,*args):
+        prompts.append(title)
+        if mode=="cancel" and title=="Approve managed copy":
+            assert panel._job is not None
+            assert not panel.close()
+            assert panel._job.cancelled.is_set()
+        return QMessageBox.StandardButton.Yes
+    QMessageBox.question=approve
     assert panel.copy.isEnabled()
-    panel.copy.click()
-    for _ in range(600):
+    try:
+        panel.copy.click()
+        deadline=time.monotonic()+12
+        while panel._job is not None and time.monotonic()<deadline:
+            app.processEvents();time.sleep(.02)
+        assert panel._job is None,panel.status.text()
+        assert prompts==["Review selected tool","Approve managed copy"],prompts
+        if mode=="copy":
+            assert len(list_managed(layout))==1,panel.status.text()
+            assert "Stored" in panel.managed.toPlainText()
+        else:
+            assert not list_managed(layout)
+        assert source.read_bytes()==b'not an executable'
+    finally:
+        if panel._job is not None:
+            panel._job.cancelled.set()
+            panel._job.wait()
+            app.processEvents()
+        assert panel.close()
         app.processEvents()
-        if not panel._job:break
-        time.sleep(.02)
-    assert panel._job is None,panel.status.text()
-    assert len(list_managed(layout))==1,panel.status.text()
-    assert 'Stored' in panel.managed.toPlainText()
-    panel.close()
+    print("NATIVE_TOOL_PANEL_PASS",mode,flush=True)
+
+
+@pytest.mark.parametrize("mode",["copy","cancel"])
+def test_live_tool_copy_in_tab(tmp_path,mode):
+    # Qt may abort inside pytest-qt's post-call event pump on Windows.
+    # A fresh child runs the actual widgets and workers, and any nonzero
+    # exit (including a native abort) fails this test, not a skip.
+    import os,subprocess,sys
+    result=subprocess.run([sys.executable,"-B",str(Path(__file__).resolve()),
+                           "--native-panel-probe",str(tmp_path),mode],
+                          env=dict(os.environ,QT_QPA_PLATFORM="offscreen"),
+                          capture_output=True,text=True,timeout=40)
+    assert result.returncode==0,result.stdout+"\\n"+result.stderr
+    assert "NATIVE_TOOL_PANEL_PASS "+mode in result.stdout
+
+
+if __name__=="__main__":
+    import sys
+    assert len(sys.argv)==4 and sys.argv[1]=="--native-panel-probe"
+    _native_panel_probe(Path(sys.argv[2]),sys.argv[3])

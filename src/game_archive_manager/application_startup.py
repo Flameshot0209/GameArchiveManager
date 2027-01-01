@@ -46,7 +46,15 @@ def open_session(layout, *, automatic_artwork=False):
         return session
     if not automatic_artwork:
         parameters['auto_artwork'] = False
-    return AcquisitionSession(layout=layout, **parameters)
+    session = AcquisitionSession(layout=layout, **parameters)
+    # Pause applies to this running session; the normal launch resumes the
+    # independent automatic artwork queue, not acquisition downloads.
+    if session.auto_artwork and "artwork" in session.artwork_pipeline.paused_stages():
+        try:
+            session.artwork_pipeline.set_stage_paused("artwork", False)
+        except (OSError, ValueError, RuntimeError) as exc:
+            session.profile_issue = f"Could not resume artwork automatically: {exc}"
+    return session
 
 
 def main(argv=None, *, native_launcher=None, ready_callback=None, package_manifest=None):
@@ -114,8 +122,36 @@ def _open_locked(app, args, native_launcher, ready_callback, package_manifest, *
         if native_launcher is not None and package_manifest is not None:
             from .update_download import UpdateDownload
             downloader = UpdateDownload(window, Path(native_launcher).parent, layout.mode)
+        def record_update(result, checker):
+            # Small, current, application-owned diagnostic; no tokens, URLs
+            # or user data. Failure to write must never prevent offline startup.
+            import json, os
+            from datetime import datetime, timezone
+            from uuid import uuid4
+            from .core.portable_bootstrap import check_path
+            temporary = None
+            try:
+                directory = check_path(layout.directory("logs"))
+                target = directory / "update-check.json"
+                if target.exists() or target.is_symlink():
+                    check_path(target, file=True)
+                temporary = directory / (".update-check-" + uuid4().hex + ".tmp")
+                with temporary.open("x", encoding="utf8") as stream:
+                    json.dump({"checked_at": datetime.now(timezone.utc).isoformat(),
+                               "edition": layout.mode, "status": result.status,
+                               "offered_version": result.version,
+                               "detail": getattr(result, "detail", ""),
+                               "attempts": getattr(checker, "attempts", 0)}, stream)
+                os.replace(temporary, target)
+            except (OSError, ValueError):
+                if temporary is not None:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         update_checker = start_application_update_check(window, edition=layout.mode,
-                            install_callback=downloader.begin if downloader is not None else None)
+                            install_callback=downloader.begin if downloader is not None else None,
+                            result_callback=record_update)
         try:
             result = app.exec()
         finally:

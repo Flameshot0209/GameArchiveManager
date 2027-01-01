@@ -31,7 +31,7 @@ class LibrarySyncPanel(QWidget):
         title=QLabel("Retrieve Library from "+self.source_mode.title()+" GAM")
         outer.addWidget(title)
         note=QLabel("The other edition must be closed. GAM retrieves library entries and cover history "
-                    "only when the current library has not changed independently since its last common copy. "
+                    "by combining exact matching entries and adding missing records. "
                     "Your existing files, local queue history and computer settings are preserved. "
                     "A verified copy of the previous library is retained. Conflicting changes are never overwritten.")
         note.setWordWrap(True)
@@ -86,14 +86,14 @@ class LibrarySyncPanel(QWidget):
             yes=QMessageBox.StandardButton.Yes
             if QMessageBox.question(self,"Retrieve Library?",
                 "GAM will close and verify both editions before retrieving the other library. "
-                "Independent edits or protected local work will stop retrieval without changing your library. "
+                "Conflicting identities, evidence or protected local work stop retrieval without changing your library. "
                 "If successful, the preceding library and artwork will be retained. Continue?",
                 yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=yes:
                 return
             window.library_sync_request=SyncRequest(source,self.source_mode,self.session.layout.mode)
             self.retrieve.setEnabled(False)
             self.cancel.setEnabled(True)
-            self.status.setText("Retrieval starts after GAM closes. If work is active, allow it to stop and close GAM again.")
+            self.status.setText("Retrieval starts after GAM closes. If work is active, GAM will ask before stopping safely.")
             window.statusBar().showMessage(self.status.text())
             QTimer.singleShot(0,window.close)
         except (OSError,ValueError) as exc:
@@ -134,7 +134,7 @@ def run_library_sync(request, target):
     queue=Queue()
     def work():
         try:
-            outcome,backup=pull_library(request.source,request.source_mode,target,request.target_mode,confirmed=True)
+            outcome,backup=pull_library(request.source,request.source_mode,target,request.target_mode,confirmed=True,merge=True)
             queue.put((outcome,backup,None))
         except Exception as exc:
             queue.put((None,None,str(exc)))
@@ -156,8 +156,8 @@ def run_library_sync(request, target):
         progress.setValue(0 if error or outcome in ("conflict","unrelated","target-newer") else 1)
         if error:
             text="Library retrieval could not finish: "+error
-        elif outcome=="updated":
-            text="Library and artwork retrieved successfully. Prior library retained at: "+str(backup)
+        elif outcome in ("updated","merged"):
+            text="Library and artwork combined successfully. Prior library retained at: "+str(backup)
         else:
             text=descriptions[outcome]
         status.setText(text+" Reopen GAM to continue.")

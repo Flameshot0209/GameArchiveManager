@@ -51,7 +51,8 @@ class _ArtworkReviewPanel(QWidget):
     _persistent = False
     _production = False
 
-    def __init__(self, games, *, cache_factory, on_closed=None, on_covers_changed=None):
+    def __init__(self, games, *, cache_factory, on_closed=None, on_covers_changed=None,
+                 initial_covers=None, owns_cache=True):
         super().__init__()
         self.setObjectName("persistentArtworkReview" if self._persistent else "disposableArtworkReview")
         self.setWindowTitle("Artwork" if self._production else "Development Persistent Front-Cover Artwork Review" if self._persistent
@@ -64,6 +65,7 @@ class _ArtworkReviewPanel(QWidget):
         self._closed = False
         self.review = None
         self.cache = cache_factory()
+        self._owns_cache = owns_cache
         try:
             root = QVBoxLayout(self)
             if self._production:
@@ -156,8 +158,10 @@ class _ArtworkReviewPanel(QWidget):
             panel.addWidget(self.close_button)
             split.addWidget(controls)
             self.grid = MasterLibraryGrid()
-            self.grid.set_library(self._games)
+            # Select the initial cover mode before inserting the populated
+            # model so opening does not perform a second full tree layout.
             self.grid.cover_toggle.setChecked(True)
+            self.grid.set_library(self._games, front_covers=initial_covers)
             split.addWidget(self.grid)
             split.setSizes([460, 790])
             self.version.currentIndexChanged.connect(self._selection_changed)
@@ -170,9 +174,13 @@ class _ArtworkReviewPanel(QWidget):
             self.refresh_button.clicked.connect(self.refresh_covers)
             self._selection_changed()
             if self._persistent:
-                self.refresh_covers()
+                if initial_covers is None:
+                    self.refresh_covers()
+                else:
+                    self.status.setText(f"{len(initial_covers)} covers from the current library view. Reload Cached Covers checks the saved images.")
         except Exception:
-            self.cache.close()
+            if self._owns_cache:
+                self.cache.close()
             raise
 
     @staticmethod
@@ -306,9 +314,9 @@ class _ArtworkReviewPanel(QWidget):
         plan = self.review
         if plan is None or self.version.currentData() != plan.version.version_id:
             return False
-        title = ("Confirm persistent development front-cover assignment" if self._persistent
+        title = ("Confirm front-cover assignment" if self._production else "Confirm persistent development front-cover assignment" if self._persistent
                  else "Confirm temporary front-cover assignment")
-        prompt = ("Store the reviewed image in this isolated durable development sidecar? "
+        prompt = ("Save the reviewed image in the application artwork library?" if self._production else "Store the reviewed image in this isolated durable development sidecar? "
                   "It will remain after closing." if self._persistent
                   else "Store only the reviewed image in this temporary cache?")
         answer = QMessageBox.question(
@@ -330,7 +338,7 @@ class _ArtworkReviewPanel(QWidget):
         self._show_history()
         # A cache commit and a display refresh are separate outcomes.
         if self.refresh_covers():
-            scope = "Persistent development" if self._persistent else "Temporary"
+            scope = "Library" if self._production else "Persistent development" if self._persistent else "Temporary"
             self.status.setText(f"{scope} assignment recorded (revision {result.revision}). "
                                 + self.status.text())
         else:
@@ -362,7 +370,8 @@ class _ArtworkReviewPanel(QWidget):
             self._invalidate()
             self.grid.set_front_covers(None)
             try:
-                self.cache.close()
+                if self._owns_cache:
+                    self.cache.close()
             finally:
                 if self._on_closed:
                     self._on_closed(self)
@@ -389,12 +398,13 @@ class PersistentArtworkReviewPanel(_ArtworkReviewPanel):
     _persistent = True
 
     def __init__(self, games, *, store=None, library_namespace=None, development_mode=False, on_closed=None,
-                 cache_factory=None, on_covers_changed=None):
+                 cache_factory=None, on_covers_changed=None, initial_covers=None, owns_cache=True):
         super().__init__(
             games,
             cache_factory=cache_factory or (lambda: PersistentArtworkCache.open(
                 store, library_namespace, development_mode=development_mode)),
             on_closed=on_closed, on_covers_changed=on_covers_changed,
+            initial_covers=initial_covers, owns_cache=owns_cache,
         )
 
 
@@ -416,6 +426,7 @@ class ApplicationArtworkReviewPanel(PersistentArtworkReviewPanel):
         self.controls_layout.insertLayout(3, row)
         self.queue_status = QLabel("")
         self.queue_status.setWordWrap(True)
+        self.queue_status.setTextFormat(Qt.TextFormat.PlainText)
         self.controls_layout.insertWidget(4, self.queue_status)
         self.pause_retrieval = QPushButton("Pause Online Retrieval")
         self.pause_retrieval.setCheckable(True)
@@ -424,6 +435,9 @@ class ApplicationArtworkReviewPanel(PersistentArtworkReviewPanel):
         self.pause_retrieval.setEnabled(session.artwork_enabled)
         self.pause_retrieval.toggled.connect(self._pause)
         self.controls_layout.insertWidget(5, self.pause_retrieval)
+        self.retrieval_report = QPushButton("Retrieval Report...")
+        self.retrieval_report.clicked.connect(self._open_retrieval_report)
+        self.controls_layout.insertWidget(6, self.retrieval_report)
         self.retrieve_selected.clicked.connect(lambda: self._queue([self.version.currentData()]))
         self.retrieve_multiple.clicked.connect(self._select_multiple)
         self.retrieve_filtered.clicked.connect(lambda: self._queue(
@@ -469,13 +483,31 @@ class ApplicationArtworkReviewPanel(PersistentArtworkReviewPanel):
 
     def _queue(self, ids):
         try:
-            images = self.cache.load(self._games).images
+            # The admitted display already contains verified covers. The
+            # worker independently verifies any existing assignment before write.
             changed = self.session.queue_artwork(
-                [vid for vid in ids if vid and vid not in images], retry_failed=True)
+                [vid for vid in ids if vid and not self.grid._front_covers.has_cover(vid)],
+                retry_failed=True)
             self.update_queue_status(self.session.artwork_pipeline.jobs())
             self.status.setText(f"{changed} new or retried artwork requests. Existing covers are retained.")
+            return changed
         except (OSError, ValueError, RuntimeError) as exc:
             self.status.setText(f"Artwork request unavailable: {exc}")
+
+    def _report_snapshot(self):
+        from .artwork_report import report_rows
+        return report_rows(self._version_records, self.session.artwork_pipeline.jobs(),
+                           self.session.pipeline.jobs(), self.grid._front_covers.has_cover)
+
+    def _retry_report(self, ids):
+        # Recheck the current durable state, current identities and cache display
+        # even if the report sat open while a worker completed.
+        retryable = {row.version_id for row in self._report_snapshot() if row.retryable}
+        return self._queue([vid for vid in ids if vid in retryable])
+
+    def _open_retrieval_report(self):
+        from .artwork_report import ArtworkReportDialog
+        ArtworkReportDialog(self, self._report_snapshot, self._retry_report).exec()
 
     def update_queue_status(self, jobs):
         if not self.session.artwork_enabled or self.session.profile_restart_required:

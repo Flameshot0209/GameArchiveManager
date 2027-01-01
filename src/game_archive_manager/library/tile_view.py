@@ -278,6 +278,7 @@ class MasterLibraryTiles(QListWidget):
         if previous is not None:
             self.takeItem(self.row(previous))
         self._hover_row=self._pinned_row=self._pressed_badge=None
+        item = None
         if record is not None:
             item=self._make_tile(record)
             key=(item.text().casefold(),gid)
@@ -289,6 +290,7 @@ class MasterLibraryTiles(QListWidget):
             if selected:
                 self.setCurrentItem(item)
         self.verticalScrollBar().setValue(scroll)
+        return item
 
     def update_version_covers(self, version_ids, artwork):
         self._art = artwork
@@ -460,13 +462,16 @@ class MasterLibraryTiles(QListWidget):
         super().scrollContentsBy(dx, dy)
         self._clear_hover()
 
+    def filter_item(self, item, query, allowed):
+        if item is not None:
+            item.setHidden(not allowed or not matches_search(query, item.data(_SEARCH), item.data(_PLATFORMS)))
+
     def set_filter(self, query, *, allowed_ids=None):
         self._hover_row = self._pinned_row = self._pressed_badge = None
         query = query.strip().casefold()
         for i in range(self.count()):
             item = self.item(i)
-            item.setHidden((allowed_ids is not None and item.data(_GAME) not in allowed_ids)
-                           or not matches_search(query, item.data(_SEARCH), item.data(_PLATFORMS)))
+            self.filter_item(item, query, allowed_ids is None or item.data(_GAME) in allowed_ids)
         self.viewport().update()
 
     def resizeEvent(self, event):

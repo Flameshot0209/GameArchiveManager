@@ -417,6 +417,7 @@ class TitleEditorPanel(QWidget):
                 name + (f' [{scope}]' if scope else ' [all consoles]')
                 for name, scope in aliases_by_game[gid]
             ))
+        item.setData(0, Qt.ItemDataRole.UserRole + 4, list(aliases_by_game[gid]))
         item.setData(0, Qt.ItemDataRole.UserRole + 3, [platform for _, platform, _ in versions_by_game[gid]])
         item.setData(0, Qt.ItemDataRole.UserRole + 2,
                      ' '.join(search_fields).casefold())
@@ -445,6 +446,8 @@ class TitleEditorPanel(QWidget):
             self._game_summaries[gid]=(gid,record["title"],len(versions))
             self._filter_records[gid]={"versions":[{"platform":v[1]} for v in versions],
                                        "collections":record.get("collections",()),"has_aliases":bool(aliases)}
+        if record is not None and old is not None:
+            structural = structural or tuple(tuple(a) for a in (old.data(0,role+4) or ())) != aliases
         if structural or old is None:
             with QSignalBlocker(self.tree):
                 if old is not None:

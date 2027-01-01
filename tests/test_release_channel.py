@@ -175,3 +175,62 @@ def test_bundled_github_channel_has_fixed_trust_and_asset_scope(edition):
     for repository in ("../GAM", "owner/../", "owner/..", "owner/game?x", "owner/GAM#x"):
         with pytest.raises(ValueError):
             github_release_channels(repository, key.public_key().public_bytes_raw())
+
+@pytest.mark.parametrize("responses, expected, attempts", [
+    ([(503, b""), (200, "signed")], "available", 2),
+    ([(200, b"{}")], "unavailable", 1),
+    ([(404, b"")], "unavailable", 1),
+    ([(503, b""), (503, b"")], "unavailable", 2),
+    ([(200, "current")], "current", 1),
+])
+def test_signed_workspace_check_retry_and_authentication(qtbot, monkeypatch, responses, expected, attempts):
+    from datetime import timedelta
+    from PySide6.QtCore import QObject, Signal, QTimer, QByteArray
+    from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
+    from game_archive_manager import startup
+    key = Ed25519PrivateKey.generate()
+    host = "https://example.invalid/releases/"
+    channel = ReleaseChannel(host+"latest.json", host+"notes", key.public_key().public_bytes_raw(),
+                             (AccessRule("example.invalid", "/releases/", "fixture"),))
+    def signed(version):
+        raw = canonical({"format":1,"application":"Game Archive Manager","version":version,
+                         "edition":"standard","url":host+"gam.zip","size":1,
+                         "sha256":sha256(b"x").hexdigest(),"runtime_manifest_sha256":"a"*64,
+                         "expires":(datetime.now(timezone.utc)+timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")})
+        return json.dumps({"manifest":base64.b64encode(raw).decode(),"signature":base64.b64encode(key.sign(raw)).decode()}).encode()
+    class Reply(QObject):
+        readyRead = Signal()
+        finished = Signal()
+        def __init__(self, status, data):
+            super().__init__()
+            self.status, self.data, self.running = status, data, True
+            QTimer.singleShot(0, self.finish)
+        def finish(self):
+            if self.running:
+                self.running = False
+                self.finished.emit()
+        def setReadBufferSize(self, size): pass
+        def readAll(self):
+            result, self.data = self.data, b""
+            return QByteArray(result)
+        def attribute(self, key): return self.status
+        def error(self): return QNetworkReply.NetworkError.NoError
+        def isRunning(self): return self.running
+        def abort(self): self.running = False
+    class Manager:
+        def get(self, req):
+            status, data = pending.pop(0)
+            assert req.attribute(QNetworkRequest.Attribute.CacheLoadControlAttribute) == QNetworkRequest.CacheLoadControl.AlwaysNetwork
+            return Reply(status, signed("1.1.0") if data == "signed" else signed("1.0.0") if data == "current" else data)
+    pending = list(responses)
+    monkeypatch.setattr(startup,"__version__","1.0.0")
+    monkeypatch.setattr(startup,"SIGNED_UPDATE_RETRY_MS",1)
+    checker = startup.SignedUpdateChecker(edition="standard",channel=channel)
+    checker._manager = Manager()
+    with qtbot.waitSignal(checker.finished, timeout=2000) as result:
+        checker.start()
+    assert result.args[0].status == expected
+    assert checker.attempts == attempts
+    assert not pending
+    assert checker._reply is None
+    assert not checker._retry_timer.isActive()

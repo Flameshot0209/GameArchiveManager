@@ -351,12 +351,26 @@ class ConnectedLibraryPanel(QWidget):
                     self.connection_status.setText(f"Saved library could not be reopened: {exc}")
         # Normal application startup remains read-only.
         elif self.development_path.is_file():
-            self.open_database(self.development_path)
+            # Capture durable receipts before loading the catalog and cache.
+            # A later poll reconciles only work committed during that load.
+            if application_session is not None:
+                self._last_acquisition_evidence = None
+                self._last_artwork_evidence = None
+                try:
+                    initial_acquisition = self._acquisition_evidence(application_session.pipeline.jobs())
+                    initial_artwork = self._artwork_evidence(application_session.artwork_pipeline.jobs())
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    initial_acquisition = initial_artwork = None
+                if self.open_database(self.development_path):
+                    self._last_acquisition_evidence = initial_acquisition
+                    self._last_artwork_evidence = initial_artwork
+            else:
+                self.open_database(self.development_path)
         if application_session is not None:
             self.open_button.setEnabled(False)
             self.open_button.setToolTip("This workspace is bound to its application-owned library.")
-            self._last_acquisition_evidence = None
-            self._last_artwork_evidence = None
+            self._last_acquisition_evidence = getattr(self, "_last_acquisition_evidence", None)
+            self._last_artwork_evidence = getattr(self, "_last_artwork_evidence", None)
             self._application_timer = QTimer(self)
             self._application_timer.setInterval(500)
             self._application_timer.timeout.connect(self._poll_application_acquisition)
@@ -600,23 +614,34 @@ class ConnectedLibraryPanel(QWidget):
                 raise RuntimeError("Library committed; refresh the display manually")
             return
         session=self.application_session
-        records=session.adapter.load(game_id=gid)
-        record=records[0] if records else None
-        prior=self.grid._filter_records.get(gid)
-        loaded=session.cache.load(records)
-        self.grid.replace_game(gid,record,front_covers=loaded.images)
-        if self._packages_window is not None and (
-                (prior or {}).get("collections") or (record or {}).get("collections")):
+        ids=gid if isinstance(gid,tuple) else (gid,)
+        affected=[]
+        all_records=[]
+        platforms=set()
+        collections_changed=False
+        for game_id in ids:
+            records=session.adapter.load(game_id=game_id)
+            record=records[0] if records else None
+            prior=self.grid._filter_records.get(game_id)
+            affected.append((game_id,record,prior))
+            all_records.extend(records)
+            collections_changed |= bool((prior or {}).get("collections") or (record or {}).get("collections"))
+            platforms.update(v["platform"] for item in (prior,record) if item for v in item["versions"])
+        loaded=session.cache.load(all_records)
+        for game_id,record,prior in affected:
+            covers={v["id"]:loaded.images[v["id"]] for v in (record or {}).get("versions",())
+                    if v["id"] in loaded.images}
+            self.grid.replace_game(game_id,record,front_covers=covers)
+            if self._artwork_review_window is not None:
+                self._artwork_review_window.replace_game_record(game_id,record,covers)
+            if self._title_review_window is not None:
+                self._title_review_window.replace_game_record(game_id,record,prior)
+        if self._packages_window is not None and collections_changed:
             self._packages_window.refresh()
-        if self._artwork_review_window is not None:
-            self._artwork_review_window.replace_game_record(gid,record,loaded.images)
-        if self._title_review_window is not None:
-            self._title_review_window.replace_game_record(gid,record,prior)
         if self.pending_panel is not None:
-            platforms={v["platform"] for item in (prior,record) if item for v in item["versions"]}
             self.pending_panel.reload_plan(records=self.grid._filter_records.values(),affected_platforms=platforms)
         if session.auto_artwork:
-            self._queue_missing_artwork(records, loaded=loaded)
+            self._queue_missing_artwork(all_records,loaded=loaded)
         self._update_details_button()
         self.artwork_button.setEnabled(bool(self.grid._filter_records))
         self.connection_status.setText(f"Library: {self.library_path.name}  |  {len(self.grid._filter_records)} games  |  Read-only display")
@@ -729,21 +754,24 @@ class ConnectedLibraryPanel(QWidget):
             from .artwork_review import PersistentArtworkReviewPanel
             from .generated_live_artwork import open_live_artwork
             try:
-                records = LibraryGridAdapter(source).load()
-                self._scoped_source(source)
-                if self.application_session is not None:
-                    from .application_artwork_cache import ApplicationArtworkCache
-                    factory = lambda: ApplicationArtworkCache.open_layout(self.application_session.layout)
-                else:
-                    factory = lambda: open_live_artwork(self._generated_placement, create=True)
                 if self.application_session is not None:
                     from .artwork_review import ApplicationArtworkReviewPanel
+                    # The session already admitted and verified the cache and
+                    # loaded this exact live catalog. Reuse display data,
+                    # not another full SQLite validation and image decode.
+                    self.application_session.cache._ensure_open()
+                    records = tuple(self.grid._filter_records.values())
                     viewer = ApplicationArtworkReviewPanel(records, session=self.application_session,
-                        cache_factory=factory, on_closed=self._artwork_review_closed,
+                        cache_factory=lambda: self.application_session.cache, owns_cache=False,
+                        initial_covers=self.grid._front_covers.snapshot(),
+                        on_closed=self._artwork_review_closed,
                         on_covers_changed=self.grid.set_front_covers)
                 else:
+                    records = LibraryGridAdapter(source).load()
+                    self._scoped_source(source)
                     viewer = PersistentArtworkReviewPanel(records,
-                        cache_factory=factory, on_closed=self._artwork_review_closed,
+                        cache_factory=lambda: open_live_artwork(self._generated_placement, create=True),
+                        on_closed=self._artwork_review_closed,
                         on_covers_changed=self.grid.set_front_covers)
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                 self._notice(f"Generated artwork review refused: {exc}")
@@ -1052,6 +1080,20 @@ class ConnectedLibraryPanel(QWidget):
         self.development_path = placement.path
         return self.open_database(placement.path)
 
+    @staticmethod
+    def _acquisition_evidence(jobs):
+        return {job.job_id: (
+                frozenset([job.version_id]+[m["version_id"] for m in
+                    (job.request.get("package") or {}).get("members",())]),
+                job.receipts.get("extract"),job.receipts.get("artwork"),
+                (job.stage,job.state,job.attempts) if job.stage=="extract" or "package" in job.request else None)
+                for job in jobs}
+
+    @staticmethod
+    def _artwork_evidence(jobs):
+        return {job.job_id: (job.version_id, job.attempts)
+                for job in jobs if job.state == "complete"}
+
     def _poll_application_acquisition(self):
         session = self.application_session
         if session is None:
@@ -1060,12 +1102,7 @@ class ConnectedLibraryPanel(QWidget):
             jobs = session.pipeline.jobs()
             # Observe durable receipt changes and extraction transitions, including
             # partial package registrations whose handler subsequently fails.
-            evidence = {job.job_id: (
-                frozenset([job.version_id]+[m["version_id"] for m in
-                    (job.request.get("package") or {}).get("members",())]),
-                job.receipts.get("extract"),job.receipts.get("artwork"),
-                (job.stage,job.state,job.attempts) if job.stage=="extract" or "package" in job.request else None)
-                for job in jobs}
+            evidence = self._acquisition_evidence(jobs)
             if evidence != self._last_acquisition_evidence:
                 previous=self._last_acquisition_evidence
                 if previous is None:
@@ -1089,8 +1126,7 @@ class ConnectedLibraryPanel(QWidget):
                         self.pending_panel.reload_plan(records=self.grid._filter_records.values(),affected_platforms=platforms)
                 self._last_acquisition_evidence = evidence
             artwork_jobs = session.artwork_pipeline.jobs()
-            art_evidence = {job.job_id: (job.version_id, job.attempts)
-                            for job in artwork_jobs if job.state == "complete"}
+            art_evidence = self._artwork_evidence(artwork_jobs)
             viewer = self._artwork_review_window
             if art_evidence != self._last_artwork_evidence:
                 if self._last_artwork_evidence is None:
@@ -1479,11 +1515,11 @@ class ConnectedLibraryPanel(QWidget):
             buttons.append(self._title_review_window.filters)
         for button in buttons:
             choices=button.selected.get("Collections",set())
-            old=plan.old_name+" (personal)"
+            old=plan.old_name
             if old in choices:
                 choices.remove(old)
                 if plan.new_name is not None:
-                    choices.add(plan.new_name+" (personal)")
+                    choices.add(plan.new_name)
                 button._update_label()
         if plan.members:
             # Collection-wide operation: apply one snapshot, not one full refresh per member.

@@ -79,6 +79,7 @@ class AcquisitionSession:
         self._artwork_lock = Lock()
         self.artwork_identity_lock = Lock()
         self.auto_artwork = auto_artwork is True
+        self.shutdown_requested = False
         self.artwork_enabled = bool(artwork_resolver.providers)
         self.destination = None if destination is None else _check_path(destination)
         if self.destination is not None:
@@ -440,6 +441,8 @@ class AcquisitionSession:
         return confirm(self,reviewed,confirmed=confirmed)
 
     def queue_artwork(self, version_ids, *, retry_failed=False, retry_revision=False):
+        if self.shutdown_requested:
+            raise ValueError("GAM is closing; pending artwork remains queued")
         if not self.artwork_enabled or self.profile_restart_required:
             raise ValueError("No active permitted online artwork provider is configured")
         ids = tuple(dict.fromkeys(version_ids))
@@ -523,6 +526,8 @@ class AcquisitionSession:
             return self._start_workers()
 
     def _start_workers(self):
+        if self.shutdown_requested:
+            raise ValueError("GAM is closing; pending acquisitions remain queued")
         if self.profile_restart_required:
             raise ValueError("Restart to apply the newly saved source profile")
         if self.stages is None:

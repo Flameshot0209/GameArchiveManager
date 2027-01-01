@@ -139,14 +139,22 @@ class ToolDiscoveryPanel(QWidget):
             self.status.setText("Stopping after the current metadata operation.")
 
     def _finished(self):
-        job, self._job = self._job, None
+        job = self._job
         if job is None:
             return
+        # finished is emitted before final native thread cleanup. Join before
+        # releasing the wrapper or starting a second worker.
+        job.wait()
         if isinstance(job,_ManagedJob):
-            self._managed_finished(job)
-            job.deleteLater()
-            self._controls()
+            try:
+                self._managed_finished(job)
+            finally:
+                if self._job is job:
+                    self._job = None
+                job.deleteLater()
+                self._controls()
             return
+        self._job = None
         if job.error:
             self.status.setText("Discovery refused: " + job.error)
         elif job.record is not None:
@@ -207,11 +215,14 @@ class ToolDiscoveryPanel(QWidget):
         if job.error:
             self.status.setText("Managed copy refused: "+job.error);self._managed_list();return
         if job.mode=="review":
+            if job.cancelled.is_set():
+                self.status.setText("Copy review cancelled.")
+                return
             review=job.result
             if QMessageBox.question(self,"Approve managed copy",
                 f"Store a verified copy of {review.candidate.observed_path}?\\nSHA-256: {review.digest}\\n"
                 "Original remains unchanged. This is not approval to execute or redistribute the tool.",
-                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
+                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes and not job.cancelled.is_set():
                 self._managed_launch(lambda cancelled,progress:copy_tool(self.layout_state,review,confirmed=True,
                     cancelled=cancelled,progress=lambda done,total:progress(f"Copying {done:,} / {total:,} bytes")),"copy")
             else:self.status.setText("Copy not approved.")

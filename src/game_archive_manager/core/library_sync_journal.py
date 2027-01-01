@@ -66,12 +66,14 @@ def _read_plan(layout, txn):
     raw = path.read_bytes()
     doc = json.loads(raw.decode("ascii"))
     keys = {"format","layout_id","mode","transaction","source_id","source_state","old_state","generation","old","new"}
+    if type(doc) is dict and doc.get("format")==2:
+        keys.add("result_state")
     if (type(doc) is not dict or set(doc) != keys or canonical(doc) != raw or type(doc["format"]) is not int
-            or doc["format"] != 1 or doc["layout_id"] != layout.layout_id or doc["mode"] != layout.mode
+            or doc["format"] not in (1,2) or doc["layout_id"] != layout.layout_id or doc["mode"] != layout.mode
             or not isinstance(doc["transaction"], str) or not _ID.fullmatch(doc["transaction"])
             or txn.name != "sync-" + doc["transaction"] or not isinstance(doc["source_id"], str)
             or not _ID.fullmatch(doc["source_id"]) or doc["source_id"] == layout.layout_id
-            or not all(isinstance(doc[k],str) and _HASH.fullmatch(doc[k]) for k in ("source_state","old_state"))
+            or not all(isinstance(doc[k],str) and _HASH.fullmatch(doc[k]) for k in ("source_state","old_state",*(("result_state",) if doc["format"]==2 else ())))
             or type(doc["generation"]) is not int or not 2 <= doc["generation"] < 2**63
             or any(type(doc[k]) is not dict or set(doc[k]) != set(_NAMES)
                    or not all(_valid_evidence(v) for v in doc[k].values()) for k in ("old","new"))):

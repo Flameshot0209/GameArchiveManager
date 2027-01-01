@@ -208,7 +208,13 @@ class LibraryTitleEditor:
 
     @classmethod
     def _assert_unambiguous(cls, db, game_id: str, title: str, platform: str = '', *, for_alias=False):
-        own_platforms = (platform,) if platform else cls._platforms(db, game_id)
+        # Read the same complete console evidence in one ordered query. A
+        # per-game lookup scans game_versions repeatedly on large libraries.
+        platforms_by_game = {}
+        for owner, console in db.execute(
+                'SELECT game_id,platform FROM game_versions ORDER BY game_id,id'):
+            platforms_by_game.setdefault(owner, []).append(console)
+        own_platforms = (platform,) if platform else platforms_by_game.get(game_id, ())
         # A trusted qualifier may be redundant, but cannot be the entire name.
         # Explicit alias scope is its source-console context; otherwise only
         # the selected game's actual versions supply trusted console evidence.
@@ -219,10 +225,11 @@ class LibraryTitleEditor:
         for found_id, name in db.execute('SELECT id,title FROM games'):
             if found_id == game_id:
                 continue
-            if keys & game_title_keys(name, cls._platforms(db, found_id)):
+            found_platforms = platforms_by_game.get(found_id, ())
+            if keys & game_title_keys(name, found_platforms):
                 # A scoped alias cannot identify another console's unrelated game.
                 if platform and not any(_norm(p) == _norm(platform)
-                                        for p in cls._platforms(db, found_id)):
+                                        for p in found_platforms):
                     continue
                 if not for_alias and tuple(sorted((game_id, found_id))) in separate:
                     continue
@@ -230,7 +237,7 @@ class LibraryTitleEditor:
         for owner, existing, scope in read_aliases(db):
             if owner == game_id or (scope and platform and _norm(scope) != _norm(platform)):
                 continue
-            existing_platforms = (scope,) if scope else cls._platforms(db, owner)
+            existing_platforms = (scope,) if scope else platforms_by_game.get(owner, ())
             if keys & game_title_keys(existing, existing_platforms):
                 raise ValueError('Title alias is already assigned to another game')
 

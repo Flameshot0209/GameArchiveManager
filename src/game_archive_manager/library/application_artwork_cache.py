@@ -14,11 +14,13 @@ from .persistent_artwork_cache import (
     _STORE_SCHEMA, _schema, _validate_content, _digest,
 )
 from .pipeline_archive import _check_path
+from .artwork_backup_retention import BACKUP_INTERVAL, projection, retire_redundant_backups, _fingerprint
+from ..core.portable_bootstrap import _checked_stat
 from ..core.application_layout import ApplicationLayout
 
 
 class ApplicationArtworkCache(PersistentArtworkCache):
-    _storage_notice = "Only the application artwork store changes; a verified backup precedes a new assignment."
+    _storage_notice = "Only the application artwork store changes; assignments are transactional; verified recovery snapshots are bounded."
 
     @classmethod
     def open_layout(cls, layout, *, create=False):
@@ -52,19 +54,59 @@ class ApplicationArtworkCache(PersistentArtworkCache):
         self._token = object()
         self._closed = False
         self.last_backup_path = None
+        self._checkpoint_count = None
+        self._checkpoint_fingerprint = None
         with closing(self._connect()) as db:
             db.execute("BEGIN")
             self._verify_store(db)
             _validate_content(db)
         return self
 
+    def _refresh_recovery(self, db):
+        latest, _, _, _ = retire_redundant_backups(self._path, db)
+        self.last_backup_path, self._checkpoint_count = latest if latest else (None, None)
+        self._checkpoint_fingerprint = (_fingerprint(_checked_stat(self.last_backup_path,file=True)[1])
+                                        if self.last_backup_path is not None else None)
+
     def _before_assignment(self, db):
         import shutil
-        # Preserve each validated backup; do not exhaust the storage device.
-        reserve = max(64 * 1024**2, self._path.stat().st_size * 2)
-        if shutil.disk_usage(self._path.parent).free < reserve:
-            raise ValueError("Insufficient space for artwork and its verified backup")
-        return super()._before_assignment(db)
+        # Existing revisions and image bytes are immutable. SQLite's write
+        # transaction protects every assignment; a periodic verified complete
+        # snapshot protects against store loss, without quadratic disk growth.
+        _validate_content(db)
+        before = projection(db)
+        count = len(before[2])
+        try:
+            unchanged = (self.last_backup_path is not None and
+                         _fingerprint(_checked_stat(self.last_backup_path,file=True)[1]) == self._checkpoint_fingerprint)
+        except (OSError, ValueError):
+            unchanged = False
+        if not unchanged:
+            self._refresh_recovery(db)
+        due = self._checkpoint_count is None or count-self._checkpoint_count >= BACKUP_INTERVAL
+        if due:
+            reserve = max(64 * 1024**2, self._path.stat().st_size * 2)
+            if shutil.disk_usage(self._path.parent).free < reserve:
+                raise ValueError("Insufficient space for artwork and its verified recovery snapshot")
+            # Existing verified snapshot is retained until the new copy passes
+            # verification. The writer transaction still holds the database.
+            super()._before_assignment(db)
+            self._refresh_recovery(db)
+            if self._checkpoint_count != count:
+                raise ValueError("New artwork recovery snapshot could not be verified")
+        return before
+
+    def _after_assignment(self, db, checkpoint, result, png):
+        identity, images, assignments = checkpoint
+        v = result.version
+        row = (v.version_id, result.revision, v.game_id, v.title, v.platform, v.edition,
+               result.image_sha256, result.source_sha256, result.source_label, result.recorded_at)
+        self._verify_store(db)
+        _validate_content(db)
+        if (self._schema_rows(db) != self._schema
+                or projection(db) != (identity, images | {result.image_sha256}, assignments | {row})
+                or db.execute("SELECT png FROM images WHERE digest=?", (result.image_sha256,)).fetchone() != (png,)):
+            raise ValueError("Artwork assignment changed unexpected store data")
 
     def _ensure_open(self):
         _check_path(self._path, file=True)

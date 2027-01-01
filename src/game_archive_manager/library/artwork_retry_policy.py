@@ -13,7 +13,7 @@ import re
 from .. import __version__
 from ..core.portable_bootstrap import check_path
 
-POLICY_REVISION = "libretro-exact-upstream-3"
+POLICY_REVISION = "libretro-exact-catalog-4"
 MARKER = "artwork-retry.json"
 PENDING = "artwork-retry.pending"
 

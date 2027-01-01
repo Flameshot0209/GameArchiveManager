@@ -121,7 +121,7 @@ def _artwork(path, layout_id, *, rebind=None):
                 raise ValueError("Clone artwork identity differs")
 
 
-def _copy_recovery(source, target):
+def _copy_recovery(source, target, *, merge=False):
     src, dst = source.directory("library"), target.directory("library")
     receipt_path = src / "title-editor-session.json"
     receipt = None
@@ -133,6 +133,10 @@ def _copy_recovery(source, target):
         if receipt["published"] is not None:
             expected_active["master_library.pre_edit.sqlite3"] = receipt["published"]
     found_active = False
+    active_destination = None
+    target_receipt = None
+    if merge and (dst / receipt_path.name).exists():
+        target_receipt, _ = read_editor_receipt(target)
     for entry in src.iterdir():
         title, imported = _TITLE_DIR.fullmatch(entry.name), _IMPORT_DIR.fullmatch(entry.name)
         if not (title or imported):
@@ -144,7 +148,20 @@ def _copy_recovery(source, target):
             if {p.name for p in entry.iterdir()} != set(expected_active):
                 raise ValueError("Active recovery backup directory has missing or unfamiliar content")
         out = dst / entry.name
-        out.mkdir()
+        if merge and out.exists() and inventory(out) != inventory(entry):
+            # A cloned editor session can have diverged backups in the same
+            # directory. Preserve both complete snapshots without modifying
+            # either baseline; the source operation files are tracked below.
+            prefix = "title-backup-" if title else "import-backup-"
+            tag = sha256(canonical([source.layout_id,entry.name,inventory(entry)])).hexdigest()[:32]
+            out = dst / (prefix + tag)
+        if out.exists():
+            if not merge or inventory(out) != inventory(entry):
+                raise ValueError("Recovery backup identity conflict; original retained")
+        else:
+            out.mkdir()
+        if active:
+            active_destination = out
         for item in entry.iterdir():
             allowed = (item.name == "master_library.pre_import.sqlite3" if imported else
                        item.name == "application-session-baseline.sqlite3" or _TITLE_FILE.fullmatch(item.name))
@@ -154,13 +171,33 @@ def _copy_recovery(source, target):
             PreImportBackup._validate(item)
             _no_sidecars(item)
             copied = out / item.name
-            _copy_exact(item, copied, expected_active.get(item.name) if active else None)
+            expected = expected_active.get(item.name) if active else None
+            if copied.exists():
+                if not merge or _digest(item) != _digest(copied) or expected is not None and _digest(copied)!=expected:
+                    raise ValueError("Recovery backup evidence differs")
+            else:
+                _copy_exact(item, copied, expected)
             PreImportBackup._validate(copied)
     if receipt is not None:
         if not found_active or sha256(check_path(receipt_path, file=True).read_bytes()).digest() != receipt_digest:
             raise ValueError("Source editor recovery receipt changed")
         receipt["layout_id"] = target.layout_id
-        with (dst / receipt_path.name).open("xb") as stream:
+        receipt["directory"] = active_destination.name
+        destination_receipt = dst / receipt_path.name
+        if target_receipt is not None:
+            active_target = dst / target_receipt["directory"]
+            for name,digest in receipt["operations"].items():
+                copied = active_target / name
+                if copied.exists():
+                    if target_receipt["operations"].get(name)!=digest or _digest(copied)!=digest:
+                        raise ValueError("Conflicting original title recovery backup")
+                else:
+                    _copy_exact(active_destination/name,copied,digest)
+                target_receipt["operations"][name]=digest
+            # Keep the target's baseline and original published recovery.
+            receipt = target_receipt
+            destination_receipt.unlink()  # private, unpublished staged copy
+        with destination_receipt.open("xb") as stream:
             stream.write(canonical(receipt))
             stream.flush()
             os.fsync(stream.fileno())
@@ -258,9 +295,15 @@ def install_with_portable_clone(source, data, package, install_target, install):
                         (source, data), (data, install_target)):
         if left == right or left in right.parents or right in left.parents:
             raise ValueError("Installation, source and data paths must be separate")
+    if install_target.exists() or install_target.is_symlink():
+        raise FileExistsError('Installation destination must be new and unused')
     if not data.exists():
         check_path(data.parent)
         data.mkdir()
+    if (data / _STATE).exists() or (data / _STATE).is_symlink():
+        from .library_sync import pull_library
+        pull_library(source,"portable",data,"standard",confirmed=True,merge=True,before_publish=install)
+        return ApplicationLayout._open(data / _STATE,"standard",create=False)
     with stage_closed_library_clone(source, "portable", data, "standard", confirmed=True) as clone:
         install()
         try:

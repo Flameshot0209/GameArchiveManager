@@ -77,6 +77,25 @@ def _catalog_title_key(title):
     return " ".join("".join(c if c.isalnum() else " " for c in title).split())
 
 
+def _platform_qualified_title(query):
+    """Only remove an explicit annotation of the already selected platform."""
+    from .console_aliases import canonical_console
+    if query.edition or query.source_id:
+        return None
+    found = re.fullmatch(r"(.+) \(([^()]+) version\)", query.title, re.IGNORECASE)
+    if not found:
+        return None
+    platform = canonical_console(query.platform)
+    return found[1] if platform and canonical_console(found[2]) == platform else None
+
+
+def _libretro_ampersand_key(title):
+    # The public thumbnail catalog uses an underscore in filenames containing
+    # ampersands. Restrict this fallback to that provider and that exact
+    # substitution; never normalize away edition, release, or platform words.
+    return _catalog_title_key(title.replace("&", "_")) if "&" in title else ""
+
+
 def _region_rank(candidate, preferred_regions):
     regions=tuple(_normalized(part) for part in candidate.region.split(","))
     for index,region in enumerate(preferred_regions):
@@ -89,6 +108,7 @@ class _CoverIndex:
     """Index candidate identity once; exact_cover remains the final authority."""
     def __init__(self, candidates):
         self.rows = tuple(candidates)
+        self.libretro_sanitized = {}
         self.exact = {}
         self.spelling = {}
         for i, item in enumerate(self.rows):
@@ -97,22 +117,46 @@ class _CoverIndex:
             key = _catalog_title_key(item.title)
             if key:
                 self.spelling.setdefault((*prefix, key), []).append(i)
+                if item.provider == "Libretro" and "_" in item.title:
+                    self.libretro_sanitized.setdefault((*prefix, key), []).append(i)
 
     def matching(self, query, catalog_spelling):
         prefix = (_normalized(query.platform), _normalized(query.edition))
-        indices = self.exact.get((*prefix, _normalized(query.title)), ())
-        if catalog_spelling:
-            possible = self.spelling.get((*prefix, _catalog_title_key(query.title)), ())
-            # Preserve original order, including duplicate URLs and region variants.
-            indices = sorted(set(indices).union(possible))
-        return tuple(self.rows[i] for i in indices)
+        titles = (query.title,)
+        alternate = _platform_qualified_title(query) if catalog_spelling else None
+        if alternate:
+            titles += (alternate,)
+        indices = set()
+        for title in titles:
+            indices.update(self.exact.get((*prefix, _normalized(title)), ()))
+            if catalog_spelling:
+                indices.update(self.spelling.get((*prefix, _catalog_title_key(title)), ()))
+                sanitized = _libretro_ampersand_key(title)
+                if sanitized:
+                    indices.update(self.libretro_sanitized.get((*prefix, sanitized), ()))
+        # Preserve original order, including duplicate URLs and region variants.
+        return tuple(self.rows[i] for i in sorted(indices))
 
 
 def exact_cover(query, candidates, *, preferred_regions=(), catalog_spelling=False):
+    candidates = tuple(candidates)
+    candidate = _exact_cover(query, candidates, preferred_regions=preferred_regions,
+                             catalog_spelling=catalog_spelling)
+    if candidate is not None or not catalog_spelling:
+        return candidate
+    alternate = _platform_qualified_title(query)
+    if alternate:
+        return _exact_cover(replace(query, title=alternate), candidates,
+                            preferred_regions=preferred_regions, catalog_spelling=True)
+    return None
+
+
+def _exact_cover(query, candidates, *, preferred_regions=(), catalog_spelling=False):
     seen, equivalent = {}, {}
     platform, edition, title = map(_normalized, (query.platform, query.edition, query.title))
     catalog_key = _catalog_title_key(query.title) if catalog_spelling else ""
     region_key = _normalized(query.region)
+    sanitized = _libretro_ampersand_key(query.title) if catalog_spelling else ""
     for item in candidates:
         if (_normalized(item.platform) != platform
                 or _normalized(item.edition) != edition):
@@ -126,7 +170,9 @@ def exact_cover(query, candidates, *, preferred_regions=(), catalog_spelling=Fal
             continue
         if _normalized(item.title)==title:
             seen[item.url]=item
-        elif catalog_key and _catalog_title_key(item.title)==catalog_key:
+        elif (catalog_key and _catalog_title_key(item.title) == catalog_key
+              or sanitized and item.provider == "Libretro" and "_" in item.title
+              and _catalog_title_key(item.title) == sanitized):
             equivalent[item.url]=item
     if not seen and equivalent:
         # A spelling fallback cannot silently collapse distinct catalog titles.
@@ -430,6 +476,7 @@ class ArtworkResolver:
         issues = []
         deferred = []
         for provider in self.providers:
+            phase = "catalog"
             try:
                 matching = getattr(provider, "matching_candidates", None)
                 candidates = (matching(query, self.catalog_spelling) if callable(matching)
@@ -437,10 +484,12 @@ class ArtworkResolver:
                 candidate = exact_cover(query, candidates,
                                         preferred_regions=self.preferred_regions,catalog_spelling=self.catalog_spelling)
                 if candidate is None:
+                    issues.append(provider.name + ": no matching release")
                     continue
                 if allow_candidate is not None and allow_candidate(candidate) is not True:
                     issues.append(provider.name + ": use not permitted")
                     continue
+                phase = "cover download"
                 try:
                     data = self.fetch(candidate.url, max_bytes=self.maximum_image_bytes)
                 except HTTPError as exc:
@@ -456,6 +505,7 @@ class ArtworkResolver:
                     exc.close()
                     data = self.fetch(upstream.url, max_bytes=self.maximum_image_bytes)
                     candidate = upstream
+                phase = "image validation"
                 if not data or len(data) > self.maximum_image_bytes:
                     raise ValueError("Artwork response exceeds configured bounds")
                 if validate_image is not None:
@@ -467,8 +517,11 @@ class ArtworkResolver:
             except ArtworkDeferred as exc:
                 deferred.append(exc.seconds)
                 issues.append(f"{provider.name}: temporarily unavailable")
+            except HTTPError as exc:
+                issues.append(f"{provider.name}: {phase} HTTP {exc.code}")
+                exc.close()
             except (OSError, ValueError) as exc:
-                issues.append(f"{provider.name}: {type(exc).__name__}")
+                issues.append(f"{provider.name}: {phase} {type(exc).__name__}")
         if deferred:
             raise ArtworkDeferred(min(deferred))
         return CoverResult("unavailable", None, None, tuple(issues))

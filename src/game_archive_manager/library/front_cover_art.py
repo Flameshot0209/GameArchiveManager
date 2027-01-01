@@ -35,6 +35,10 @@ class FrontCoverArt:
             self._icons.pop(vid,None)
         self._images.update(replacement._images)
 
+    def snapshot(self):
+        """Share already validated display pixels, never placeholder identities."""
+        return {vid: QPixmap(image) for vid, image in self._images.items()}
+
     def has_cover(self, version_id):
         return isinstance(version_id, str) and version_id in self._images
 

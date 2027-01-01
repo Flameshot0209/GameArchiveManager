@@ -24,14 +24,15 @@ def test_real_application_manual_actions_and_live_collection_sync(tmp_path,monke
     monkeypatch.setattr(QMessageBox,"information",lambda *a,**k:QMessageBox.StandardButton.Ok)
     monkeypatch.setattr(QInputDialog,"getText",lambda *a,**k:("Favorites",True))
     def dialog_entry(dialog):
-        combos=dialog.findChildren(QComboBox)
-        assert len(combos)==1
-        combos[0].setCurrentText("PS3" if dialog.windowTitle()=="Add Console Version" else "PlayStation 2")
-        if dialog.windowTitle()=="Add Console Version":
-            assert len([line for line in dialog.findChildren(QLineEdit) if line.parent()==dialog])==1
         if dialog.windowTitle()=="Add Game":
-            lines=[line for line in dialog.findChildren(QLineEdit) if line.parent()==dialog]
-            lines[0].setText("Manual GUI Puzzle")
+            _,title,platform,_=dialog.rows[0]
+            title.setText("Manual GUI Puzzle")
+            platform.setCurrentText("PlayStation 2")
+        else:
+            combos=dialog.findChildren(QComboBox)
+            assert len(combos)==1
+            combos[0].setCurrentText("PS3")
+            assert len([line for line in dialog.findChildren(QLineEdit) if line.parent()==dialog])==1
         return QDialog.DialogCode.Accepted
     monkeypatch.setattr(QDialog,"exec",dialog_entry)
     with AcquisitionSession(layout=layout,destination=None,releases=(),access_rules=(),
@@ -53,7 +54,7 @@ def test_real_application_manual_actions_and_live_collection_sync(tmp_path,monke
             menu=panel.manual_controls.menu(gid,first)
             menu.findChild(QAction,"contextNewCollection").trigger()
             assert not messages,messages
-            assert panel.grid.tree.topLevelItem(0).text(5)=="Favorites (personal)"
+            assert panel.grid.tree.topLevelItem(0).text(5)=="Favorites"
             assert collections.table.topLevelItemCount()==1
             assert collections.table.topLevelItem(0).childCount()==1
             shared=panel._manual_storage()
@@ -72,7 +73,7 @@ def test_real_application_manual_actions_and_live_collection_sync(tmp_path,monke
             assert not messages,messages
             assert panel.grid.tree.topLevelItem(0).text(1)=="PS3"
             assert editor.tree.topLevelItem(0).childCount()==2
-            panel.grid.filters.choose("Collections","Favorites (personal)",True)
+            panel.grid.filters.choose("Collections","Favorites",True)
             assert not panel.grid.tree.topLevelItem(0).isHidden()
             editor.manual_controls.menu(gid).findChild(QAction,"contextCollectionMembership").trigger()
             assert not messages,messages
@@ -174,16 +175,17 @@ def test_collection_workspace_rename_delete_and_live_filters(tmp_path,monkeypatc
             collections=panel._packages_window
             assert panel.open_title_review()
             editor=panel._title_review_window
-            panel.grid.filters.choose("Collections","Original (personal)",True)
-            editor.filters.choose("Collections","Original (personal)",True)
-            collections.table.setCurrentItem(collections.table.topLevelItem(0))
+            panel.grid.filters.choose("Collections","Original",True)
+            editor.filters.choose("Collections","Original",True)
+            collections.table.topLevelItem(0).setExpanded(True)
+            collections.table.setCurrentItem(collections.table.topLevelItem(0).child(0))
             assert collections.rename_collection.isEnabled()
             collections.rename_collection.click()
             assert not messages,messages
-            assert collections.table.topLevelItem(0).text(0)=="Renamed (personal)"
-            assert panel.grid.filters.selected["Collections"]=={"Renamed (personal)"}
-            assert editor.filters.selected["Collections"]=={"Renamed (personal)"}
-            assert panel.grid.tree.topLevelItem(0).text(5)=="Renamed (personal)"
+            assert collections.table.topLevelItem(0).text(0)=="Renamed"
+            assert panel.grid.filters.selected["Collections"]=={"Renamed"}
+            assert editor.filters.selected["Collections"]=={"Renamed"}
+            assert panel.grid.tree.topLevelItem(0).text(5)=="Renamed"
             collections.table.setCurrentItem(collections.table.topLevelItem(0))
             assert collections.delete_collection.isEnabled()
             collections.delete_collection.click()
@@ -267,6 +269,15 @@ def test_context_menu_exec_defers_add_console_until_popup_closed(tmp_path,monkey
         try:
             assert panel.open_title_review()
             editor=panel._title_review_window
+            with monkeypatch.context() as patch:
+                def no_full_reload(*a, **k):
+                    raise AssertionError("Opening Artwork repeated full catalog/cover admission")
+                patch.setattr(session.cache, "load", no_full_reload)
+                patch.setattr(session.adapter, "load", no_full_reload)
+                assert panel.open_artwork_review()
+            assert panel._artwork_review_window.cache is session.cache
+            panel._close_artwork_review()
+            assert session.cache.load(session.adapter.load()).images == {}
             assert panel.open_artwork_review()
             assert panel.open_pending_acquisition()
             panel.workspace_tabs.setCurrentWidget(panel.workspace_tabs.primary)
@@ -303,3 +314,89 @@ def test_context_menu_exec_defers_add_console_until_popup_closed(tmp_path,monkey
             assert editor.tree.topLevelItem(0).childCount()==2
         finally:
             window.close();app.processEvents()
+
+def test_right_click_rename_and_editor_change_are_scoped_and_removable(tmp_path, monkeypatch):
+    app=QApplication.instance() or QApplication([])
+    root=tmp_path/"portable";root.mkdir()
+    layout=ApplicationLayout.portable(root,create=True);path=layout.library_database()
+    db=LibraryDatabase(path);db.initialize()
+    DigitalArchive(path).initialize();PhysicalCollection(path).initialize()
+    gid=db.create_game("First", "PS2")
+    other=db.create_game("Unrelated", "GBA")
+    messages=[]
+    monkeypatch.setattr(QMessageBox,"question",lambda *a,**k:QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox,"warning",lambda *a,**k:messages.append(a[2]) or QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QInputDialog,"getText",lambda *a,**k:("Renamed",True))
+    with AcquisitionSession(layout=layout,destination=None,releases=(),access_rules=(),
+            artwork_resolver=ArtworkResolver([],lambda *a,**k:b""),may_use_artwork=lambda _:False,
+            max_download_bytes=4096,max_extracted_bytes=4096,auto_artwork=False) as session:
+        window=MainWindow(application_acquisition_session=session)
+        panel=window.application_library_view.connected_panel
+        window.show()
+        try:
+            assert panel.open_title_review()
+            editor=panel._title_review_window
+            assert panel.open_artwork_review()
+            unaffected=panel.grid.tree.topLevelItem(1)
+            unrelated_editor=editor.tree.topLevelItem(1)
+            def no_full(*a,**k): raise AssertionError("Single-game edit performed a full refresh")
+            with monkeypatch.context() as patch:
+                patch.setattr(panel,"refresh",no_full)
+                patch.setattr(editor,"refresh",no_full)
+                assert panel.manual_controls.rename_game(gid)
+                editor.tree.setCurrentItem(editor.tree.topLevelItem(0))
+                editor.new_name.setText("Second Rename")
+                editor._rename()
+                assert not messages,messages
+                assert panel.grid.tree.topLevelItem(0).text(0)=="Second Rename"
+                assert panel.grid.tree.topLevelItem(1) is unaffected
+                assert editor.tree.topLevelItem(1) is unrelated_editor
+            assert panel.manual_controls.remove(gid),messages
+            assert [g["id"] for g in db.list_games()]==[other]
+        finally:
+            window.close();app.processEvents()
+
+def test_real_add_multiple_games_and_shared_collection(tmp_path,monkeypatch):
+    from game_archive_manager.library.manual_library_controls import AddGamesDialog
+    app=QApplication.instance() or QApplication([])
+    launch=tmp_path/"portable"; launch.mkdir()
+    layout=ApplicationLayout.portable(launch,create=True)
+    db=LibraryDatabase(layout.library_database())
+    db.initialize()
+    DigitalArchive(layout.library_database()).initialize()
+    PhysicalCollection(layout.library_database()).initialize()
+    db.create_game("Existing","PS2")
+    messages=[]
+    monkeypatch.setattr(QMessageBox,"question",lambda *a,**k:QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox,"warning",lambda *a,**k:messages.append(a[2]) or QMessageBox.StandardButton.Ok)
+    def dialog_entry(dialog):
+        assert isinstance(dialog,AddGamesDialog)
+        dialog.add_item.click()
+        for (_,title,platform,_),name,console in zip(dialog.rows,("One","Two"),("PS2","GBA")):
+            title.setText(name)
+            platform.setCurrentText(console)
+        dialog.collection.setCurrentIndex(dialog.collection.count()-1)
+        assert dialog.new_collection.isEnabled()
+        dialog.new_collection.setText("New Series")
+        return QDialog.DialogCode.Accepted
+    monkeypatch.setattr(AddGamesDialog,"exec",dialog_entry)
+    with AcquisitionSession(layout=layout,destination=None,releases=(),access_rules=(),
+            artwork_resolver=ArtworkResolver([],lambda *a,**k:b""),may_use_artwork=lambda _:False,
+            max_download_bytes=4096,max_extracted_bytes=4096) as session:
+        window=MainWindow(application_acquisition_session=session)
+        panel=window.application_library_view.connected_panel
+        window.show()
+        try:
+            assert panel.open_saved_collections()
+            assert panel.open_title_review()
+            root=panel.grid.tree.topLevelItem(0)
+            assert panel.manual_controls.add_game()
+            assert not messages,messages
+            assert panel.grid.tree.topLevelItem(0) is root
+            assert panel.grid.tree.topLevelItemCount()==3
+            assert panel._title_review_window.tree.topLevelItemCount()==3
+            assert panel._packages_window.table.topLevelItem(0).childCount()==2
+            assert len(panel._manual_storage().operations)==1
+        finally:
+            window.close()
+            app.processEvents()

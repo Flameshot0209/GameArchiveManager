@@ -8,7 +8,7 @@ from game_archive_manager.library.view import LibraryView
 
 
 def test_application_version():
-    assert __version__ == "0.1.1"
+    assert __version__ == "0.1.2"
 
 
 def test_main_window_uses_library_module():

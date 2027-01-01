@@ -38,7 +38,7 @@ class PackageTreeWindow(QWidget):
         self.subtitle = QLabel('Read-only multi-game collections. Standalone release/title aliases are not packages.')
         if self.include_personal:
             heading.setText("Collections")
-            self.subtitle.setText("Source packages are read-only. Manage personal collections from a game's right-click menu.")
+            self.subtitle.setText("Select a collection or one of its games to rename or delete it. Source packages are read-only.")
         outer.addWidget(self.subtitle)
         self.search = QLineEdit()
         self.search.setPlaceholderText('Filter packages or individual game titles...')
@@ -87,6 +87,7 @@ class PackageTreeWindow(QWidget):
         self._populate()
         self.search.textChanged.connect(self._filter)
         self.table.currentItemChanged.connect(self._select_item)
+        self.table.itemSelectionChanged.connect(self._update_collection_buttons)
         self.setStyleSheet('''
             QWidget { background: #172434; color: #e8edf4; font-size: 12px; }
             QTreeWidget, QTextEdit { background: #202e42; color: #f1f6fd;
@@ -108,6 +109,7 @@ class PackageTreeWindow(QWidget):
         return rows
 
     def refresh(self):
+        selected=self._personal_selection()
         expanded={self.table.topLevelItem(i).data(0,Qt.ItemDataRole.UserRole)[1]["id"]
                   for i in range(self.table.topLevelItemCount()) if self.table.topLevelItem(i).isExpanded()}
         self.rows=self._read_rows()
@@ -117,6 +119,9 @@ class PackageTreeWindow(QWidget):
             item=self.table.topLevelItem(i)
             if item.data(0,Qt.ItemDataRole.UserRole)[1]["id"] in expanded:
                 item.setExpanded(True)
+            if selected is not None and item.data(0,Qt.ItemDataRole.UserRole)[1]["id"]==selected["id"] and not item.isHidden():
+                self.table.setCurrentItem(item)
+        self._update_collection_buttons()
 
     def set_placement(self, placement):
         """Refresh the connected generated view, preserving its search."""
@@ -163,6 +168,9 @@ class PackageTreeWindow(QWidget):
             top.setHidden(not (pkg_match or any_child))
             if needle and any_child:
                 top.setExpanded(True)
+        self._update_collection_buttons()
+
+    def _update_collection_buttons(self):
         if self._manage_personal is not None:
             enabled=self._personal_selection() is not None
             self.rename_collection.setEnabled(enabled)
@@ -171,6 +179,10 @@ class PackageTreeWindow(QWidget):
     def _personal_selection(self):
         item=self.table.currentItem()
         if item is None or item.isHidden() or not item.isSelected():
+            return None
+        if item.parent() is not None:
+            item=item.parent()
+        if item.isHidden():
             return None
         payload=item.data(0,Qt.ItemDataRole.UserRole)
         if payload and payload[0]=="package" and payload[1].get("personal"):

@@ -167,7 +167,7 @@ def test_actual_entrypoint_retrieves_after_state_lease_released(tmp_path,qapp,mo
     monkeypatch.setattr(QMessageBox,"question",lambda *a,**k:QMessageBox.StandardButton.Yes)
     def run(request,parent):
         calls.append((request,parent))
-        assert sync.pull_library(request.source,request.source_mode,parent,request.target_mode,confirmed=True)[0]=="updated"
+        assert sync.pull_library(request.source,request.source_mode,parent,request.target_mode,confirmed=True,merge=True)[0]=="merged"
     monkeypatch.setattr(library_sync_ui,"run_library_sync",run)
     def ready():
         def perform():

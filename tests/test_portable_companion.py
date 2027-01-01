@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import Message
 from hashlib import sha256
 from io import BytesIO
+from urllib.error import HTTPError
 import json
 from pathlib import Path
 import os
@@ -38,6 +39,8 @@ class Opener:
         url = request.full_url
         self.requests.append(url)
         assert not request.has_header("Authorization")
+        if url not in self.files:
+            raise HTTPError(url, 404, "Fixture missing", Message(), BytesIO())
         return Response(url, self.files[url])
 
 
@@ -94,6 +97,25 @@ def test_verified_companion_build_create_fresh_clone_and_refuse_tampering(tmp_pa
         create_portable(tmp_path/"bad", companion, channel, current=version, opener=Opener(bad), confirmed=True)
     assert not (tmp_path/"bad").exists()
     assert set(opener.requests) == {feed_url,zip_url,setup_url}
+    old_feed, _, _ = companion_urls(channel, "1.0.0")
+    latest_files = {**files, channel.manifest_url: (archive.parent/"latest-portable.json").read_bytes()}
+    fallback = Opener(latest_files)
+    assert fetch_companion(channel, current="1.0.0", opener=fallback) == companion
+    assert fallback.requests == [old_feed, channel.manifest_url, feed_url]
+    newer = create_portable(tmp_path/"newer", companion, channel, current="1.0.0", opener=fallback,
+                            confirmed=True)
+    assert (newer/"GAM Setup.exe").read_bytes() == setup.read_bytes()
+    with pytest.raises(ValueError, match="older"):
+        create_portable(tmp_path/"older", companion, channel, current="1.2.0", opener=fallback,
+                        confirmed=True)
+    wrong = Opener({**latest_files, old_feed: b"{}"})
+    with pytest.raises(ValueError):
+        fetch_companion(channel, current="1.0.0", opener=wrong)
+    assert wrong.requests == [old_feed]
+    wrong = Opener({**latest_files, channel.manifest_url: b"{}"})
+    with pytest.raises(ValueError):
+        fetch_companion(channel, current="1.0.0", opener=wrong)
+    assert wrong.requests == [old_feed, channel.manifest_url]
 
 def test_actual_standard_entrypoint_closes_and_releases_source_before_creation(tmp_path, monkeypatch):
     from PySide6.QtWidgets import QApplication

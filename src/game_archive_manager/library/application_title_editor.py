@@ -53,10 +53,20 @@ class ApplicationTitleEditorPanel(DisposableTitleEditorPanel):
         if self._application_manual_changed is not None:
             self._application_manual_changed(gid)
         else:
-            self.refresh(selected_id=gid)
+            self.refresh(selected_id=gid[0] if isinstance(gid,tuple) else gid)
             self._application_changed()
 
     def _after_write(self, result, label, selected_id=None):
+        from .editor_rename import EditorResult
+        if isinstance(result, EditorResult) and result.changed and selected_id and self._application_manual_changed is not None:
+            try:
+                self._application_manual_changed(selected_id)
+                self.status.setText(f"{label} saved. Backup: {result.backup_path}")
+            except Exception as exc:
+                from PySide6.QtWidgets import QMessageBox
+                self.status.setText(f"{label} saved; display refresh failed.")
+                QMessageBox.warning(self, "Saved; display refresh failed", str(exc))
+            return
         TitleEditorPanel._after_write(self, result, label, selected_id)
         if result.changed:
             self._application_changed()

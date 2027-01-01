@@ -102,12 +102,27 @@ using System.Windows.Forms;
 class WizardProbe {
     static int buttons=0, fields=0, checks=0;
     static Exception failure;
+    static bool existing;
+    static int disabledChecks, disabledButtons;
     static double Channel(int r) { double n=r/255.0; return n<=0.04045?n/12.92:Math.Pow((n+0.055)/1.055,2.4); }
     static double L(Color c) { return .2126*Channel(c.R)+.7152*Channel(c.G)+.0722*Channel(c.B); }
     static void Contrast(Control c) {
         double a=L(c.ForeColor), b=L(c.BackColor);
         if ((Math.Max(a,b)+.05)/(Math.Min(a,b)+.05)<4.5)
             throw new Exception("Unreadable control: "+c.Text);
+    }
+    static void PaintedDisabledText(Control c, Rectangle textArea) {
+        using (var image = new Bitmap(c.Width, c.Height)) {
+            c.DrawToBitmap(image, c.ClientRectangle);
+            double background=L(c.BackColor); int readable=0;
+            for(int y=textArea.Top;y<textArea.Bottom;y++)
+                for(int x=textArea.Left;x<textArea.Right;x++) {
+                    double pixel=L(image.GetPixel(x,y));
+                    if((Math.Max(pixel,background)+.05)/(Math.Min(pixel,background)+.05)>=4.5)
+                        readable++;
+                }
+            if(readable<12)throw new Exception("Disabled text not visibly painted: "+c.Text);
+        }
     }
     [STAThread] static int Main() {
         Application.EnableVisualStyles();
@@ -126,19 +141,59 @@ class WizardProbe {
                         if(!high && (b.UseVisualStyleBackColor || b.FlatStyle!=FlatStyle.Flat))
                             throw new Exception("Button uses ambiguous system color rendering");
                         if(b.Enabled)Contrast(b);
+                        else {
+                            disabledButtons++;
+                            if(!high)PaintedDisabledText(b,new Rectangle(8,4,b.Width-16,b.Height-8));
+                        }
                     } else if(c is TextBox){fields++;if(c.Enabled)Contrast(c);}
-                    else if(c is CheckBox){checks++;Contrast(c);}
+                    else if(c is CheckBox){
+                        checks++;Contrast(c);
+                        if(!c.Enabled){
+                            disabledChecks++;
+                            if(!high)PaintedDisabledText(c,new Rectangle(25,3,c.Width-30,c.Height-6));
+                        }
+                    }
                 }
                 if(buttons!=4 || fields!=2 || checks!=2)throw new Exception("Missing wizard controls");
+                if(disabledButtons!=1 || disabledChecks!=0)
+                    throw new Exception("Unexpected disabled control states");
+                CheckBox cloneBox=null;
+                foreach(Control c in form.Controls)
+                    if(c is CheckBox && (c.Text.StartsWith("Clone library") || c.Text.StartsWith("Merge library")))cloneBox=(CheckBox)c;
+                if(cloneBox==null || !cloneBox.Enabled)throw new Exception("Clone/merge choice unavailable");
+                cloneBox.Checked=true;
+                int enabledFields=0,enabledBrowse=0;
+                foreach(Control c in form.Controls){
+                    if(c is TextBox && c.Enabled)enabledFields++;
+                    if(c is Button && c.Text=="Browse..." && c.Enabled)enabledBrowse++;
+                }
+                if(enabledFields!=2 || enabledBrowse!=2)throw new Exception("Clone source selection inactive");
+                cloneBox.Checked=false;
+                if(existing){
+                    bool explained=false;
+                    foreach(Control c in form.Controls)
+                        if(c is Label && c.Text.Contains("selected Portable data is merged"))explained=true;
+                    if(!explained)throw new Exception("Missing explanation for protected existing library");
+                }
             } catch(Exception ex){failure=ex;}
             finally{form.DialogResult=DialogResult.Cancel;form.Close();}
         };
-        timer.Start();
         var method=typeof(GamLauncher).GetMethod("ChooseInstallLocation", BindingFlags.NonPublic|BindingFlags.Static);
-        object[] args={System.IO.Path.GetTempPath(),System.IO.Path.Combine(System.IO.Path.GetTempPath(),Guid.NewGuid().ToString()),null,false,null};
-        bool accepted=(bool)method.Invoke(null,args);
-        if(failure!=null){Console.Error.WriteLine(failure);return 1;}
-        if(accepted || buttons!=4 || fields!=2 || checks!=2)return 2;
+        string data=System.IO.Path.Combine(System.IO.Path.GetTempPath(),Guid.NewGuid().ToString());
+        try {
+            foreach(bool preserve in new bool[]{false,true}) {
+                existing=preserve;
+                if(preserve)System.IO.Directory.CreateDirectory(System.IO.Path.Combine(data,"GAM-data"));
+                buttons=fields=checks=disabledButtons=disabledChecks=0;
+                timer.Start();
+                object[] args={System.IO.Path.GetTempPath(),data,null,false,null};
+                bool accepted=(bool)method.Invoke(null,args);
+                if(failure!=null){Console.Error.WriteLine(failure);return 1;}
+                if(accepted || buttons!=4 || fields!=2 || checks!=2)return 2;
+            }
+        } finally {
+            if(System.IO.Directory.Exists(data))System.IO.Directory.Delete(data,true);
+        }
         Console.WriteLine("INSTALL_WIZARD_CONTRAST_AND_CANCEL_PASS");
         return 0;
     }

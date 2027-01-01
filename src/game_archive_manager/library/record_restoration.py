@@ -189,6 +189,10 @@ def _review(db, path, backup, audit_id):
         scopes = tuple(r[2] for r in plan.original_versions)
         title = plan.original_games[0][1]
         original_candidates = _identity_candidates(original, game_id, title, scopes)
+        aliases = dict(plan.detached_import_history).get("game_title_aliases", ())
+        alias_candidates = [(name, (scope,) if scope else scopes,
+            _identity_candidates(original, game_id, name, (scope,) if scope else scopes))
+            for _, _, name, scope, _ in aliases]
 
     current = _snapshot(db)
     if current[0] != expected_schema:
@@ -242,6 +246,12 @@ def _review(db, path, backup, audit_id):
     # misclassify an exact inverse as a new conflict, but refuse new candidates.
     if _identity_candidates(db, game_id, title, scopes) - original_candidates:
         raise ValueError("New competing canonical or alias identity; restoration blocked.")
+    for name, alias_scopes, prior_candidates in alias_candidates:
+        if _identity_candidates(db, game_id, name, alias_scopes) - prior_candidates:
+            raise ValueError("New competing source alias identity; restoration blocked.")
+    for _, _, name, scope, _ in aliases:
+        if affected("game_title_aliases", "source_title=? COLLATE NOCASE AND platform=? COLLATE NOCASE", (name,scope)):
+            raise ValueError("Source alias has been reused; restoration blocked.")
     if plan.detached_memberships:
         from .user_collections import list_collections
         if not {cid for cid,_ in plan.detached_memberships} <= {cid for cid,_ in list_collections(db)}:

@@ -4,14 +4,103 @@ import sqlite3
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QComboBox,QDialog,QDialogButtonBox,QFormLayout,
-    QInputDialog,QLineEdit,QMenu,QMessageBox,QPushButton)
+    QInputDialog,QLineEdit,QMenu,QMessageBox,QPushButton,QVBoxLayout,QHBoxLayout,
+    QWidget,QScrollArea,QLabel)
 from .console_aliases import supported_consoles
-from .manual_library import preview_manual_edit, execute_manual_edit
+from .manual_library import (preview_manual_edit,execute_manual_edit,
+    preview_manual_batch,execute_manual_batch)
 from .record_deletion import preview_record_deletion, execute_record_deletion
 from .user_collections import list_collections, memberships
 from .workspace_tabs import compact_button
 
 _ERRORS=(ValueError,RuntimeError,PermissionError,OSError,sqlite3.Error)
+
+class AddGamesDialog(QDialog):
+    def __init__(self,parent,collections):
+        super().__init__(parent)
+        self.setWindowTitle("Add Game")
+        self.resize(680,320)
+        root=QVBoxLayout(self)
+        root.addWidget(QLabel("Add individual games; a collection is optional."))
+        self.rows=[]
+        scroll=QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        body=QWidget(scroll)
+        self.items=QVBoxLayout(body)
+        self.items.addStretch()
+        scroll.setWidget(body)
+        root.addWidget(scroll,1)
+        controls=QHBoxLayout()
+        self.add_item=QPushButton("Add Item",self)
+        self.remove_item=QPushButton("Remove Last Item",self)
+        controls.addWidget(self.add_item)
+        controls.addWidget(self.remove_item)
+        controls.addStretch()
+        root.addLayout(controls)
+        form=QFormLayout()
+        self.collection=QComboBox(self)
+        self.collection.addItem("No collection",None)
+        for cid,name in collections:
+            self.collection.addItem(name,cid)
+        self.collection.addItem("Create new collection...", "")
+        self.new_collection=QLineEdit(self)
+        self.new_collection.setPlaceholderText("New collection name")
+        self.new_collection.setEnabled(False)
+        self.collection.currentIndexChanged.connect(
+            lambda *_:self.new_collection.setEnabled(self.collection.currentData()==""))
+        form.addRow("Collection:",self.collection)
+        form.addRow("New collection:",self.new_collection)
+        root.addLayout(form)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel,self)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+        self.add_item.clicked.connect(self.append_item)
+        self.remove_item.clicked.connect(self.remove_last)
+        self.append_item()
+
+    def append_item(self):
+        if len(self.rows)>=50:
+            return
+        item=QWidget(self)
+        layout=QHBoxLayout(item)
+        layout.setContentsMargins(0,0,0,0)
+        title=QLineEdit(item)
+        title.setPlaceholderText("Game title")
+        title.setAccessibleName("Game title")
+        platform=QComboBox(item)
+        platform.setEditable(True)
+        platform.setAccessibleName("Console")
+        platform.addItem("")
+        platform.addItems(supported_consoles())
+        edition=QLineEdit(item)
+        edition.setPlaceholderText("Edition (optional)")
+        layout.addWidget(title,3)
+        layout.addWidget(platform,2)
+        layout.addWidget(edition,2)
+        self.items.insertWidget(self.items.count()-1,item)
+        self.rows.append((item,title,platform,edition))
+        self.remove_item.setEnabled(len(self.rows)>1)
+        self.add_item.setEnabled(len(self.rows)<50)
+        title.setFocus()
+
+    def remove_last(self):
+        if len(self.rows)>1:
+            item,*_=self.rows.pop()
+            self.items.removeWidget(item)
+            item.deleteLater()
+        self.remove_item.setEnabled(len(self.rows)>1)
+        self.add_item.setEnabled(True)
+
+    def values(self):
+        games=[dict(title=title.text(),platform=platform.currentText(),edition=edition.text())
+               for _,title,platform,edition in self.rows]
+        selected=self.collection.currentData()
+        name=self.new_collection.text() if selected=="" else ""
+        if selected=="" and not name.strip():
+            raise ValueError("Enter a new collection name")
+        return games, selected or "", name
+
 
 class ManualLibraryControls:
     def __init__(self,parent,database,storage,on_changed):
@@ -93,12 +182,54 @@ class ManualLibraryControls:
         return result.changed
 
     def add_game(self):
-        values=self._form("Add Game",include_title=True)
-        return self.run("create_game",**values) if values is not None else False
+        try:
+            path=self.database()
+            if path is None:
+                raise ValueError("Open the application library first")
+            with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as db:
+                db.execute("PRAGMA query_only=ON")
+                collections=list_collections(db)
+            dialog=AddGamesDialog(self.parent,collections)
+            if dialog.exec()!=QDialog.DialogCode.Accepted:
+                return False
+            games,cid,name=dialog.values()
+            storage=self.storage()
+            plan=preview_manual_batch(storage,games,collection_id=cid,collection_name=name)
+            if not self._confirm("Confirm library addition",plan.description+"\n\nA verified backup will be retained. No game files will change."):
+                return False
+            ids=execute_manual_batch(storage,plan,confirmed=True)
+        except _ERRORS as exc:
+            QMessageBox.warning(self.parent,"Library addition refused",str(exc))
+            return False
+        self._changed(ids[0] if len(ids)==1 else ids)
+        return True
 
     def add_version(self,gid):
         values=self._form("Add Console Version",include_title=False)
         return self.run("add_version",game_id=gid,**values) if values is not None else False
+
+    def rename_game(self,gid):
+        from .editor_rename import LibraryTitleEditor
+        try:
+            title,_,_,_=self._read(gid)
+            name,ok=QInputDialog.getText(self.parent,"Rename Game","Game title:",text=title)
+            if not ok:
+                return False
+            storage=self.storage()
+            editor=LibraryTitleEditor(storage.database,storage.backups,development_mode=True,storage_context=storage)
+            plan=editor.preview_rename(gid,name,remember_old_title=True)
+            if not plan.change_needed:
+                return False
+            if not self._confirm("Confirm Game Rename",f"Rename {plan.old_title} to {plan.new_title}?\nThe previous title is retained as a source alias. Game files and existing versions are preserved."):
+                return False
+            result=editor.rename_game(gid,plan.new_title,confirmed=True,remember_old_title=True,
+                                     expected_old_title=plan.old_title,expected_state=plan.state_token)
+        except _ERRORS as exc:
+            QMessageBox.warning(self.parent,"Rename refused",str(exc))
+            return False
+        if result.changed:
+            self._changed(gid)
+        return result.changed
 
     def create_collection(self,gid):
         name,ok=QInputDialog.getText(self.parent,"New Personal Collection","Collection name:")
@@ -127,7 +258,7 @@ class ManualLibraryControls:
             if plan.detached_memberships:
                 desc+=f"\n\nUnassign from {len(plan.detached_memberships)} personal collection(s). Collections themselves remain intact."
             if plan.detached_import_history:
-                desc+="\n\nRemove associated catalog and verification records from the active library. The original file paths, verification and import evidence will be retained in the recovery backup; the spreadsheet can be imported again."
+                desc+="\n\nRemove associated catalog, title aliases and verification records from the active library. The original file paths, verification and import evidence will be retained in the recovery backup; the spreadsheet can be imported again."
                 holdings=dict(plan.detached_import_history).get("physical_copies", ())
                 if holdings:
                     desc+=f"\n\nRemove {sum(r[2] for r in holdings)} recorded physical copies from this catalog only. The physical games are unaffected; exact owners and quantities remain recoverable."
@@ -152,6 +283,7 @@ class ManualLibraryControls:
             return a
         action(menu,"Add Game...",self.add_game,"contextAddGame")
         action(menu,"Add Console Version...",lambda:self.add_version(gid),"contextAddVersion")
+        action(menu,"Rename Game...",lambda:self.rename_game(gid),"contextRenameGame")
         if vid is not None:
             version=next((v for v in versions if v[0]==vid),None)
             if version is None: raise ValueError("Selected version no longer exists")

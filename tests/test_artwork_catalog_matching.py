@@ -136,3 +136,26 @@ def test_upstream_candidate_does_not_accept_unsafe_paths_or_raw_recursion():
     assert alternate is not None and lib.upstream_candidate(alternate) is None
     for suffix in ("../other.png","%2e%2e%2fother.png","bad%5Cname.png","foo%252Fbar.png","bad%00name.png","foo.png?x=1"):
         assert lib.upstream_candidate(replace(candidate,url=base+suffix)) is None
+
+def test_libretro_sanitized_ampersand_and_explicit_platform_annotation():
+    from dataclasses import replace
+    from game_archive_manager.library.artwork_providers import _CoverIndex
+    candidate = replace(cover("Game _ Watch Gallery 4", "USA", "sanitized"), provider="Libretro")
+    other = replace(candidate, provider="Fixture")
+    demo = replace(candidate, title="Game _ Watch Gallery 4 Demo")
+    q = CoverQuery("Game & Watch Gallery 4 (GBA version)", "GBA")
+    index = _CoverIndex([candidate, other, demo])
+    assert exact_cover(q, [candidate], catalog_spelling=True) == candidate
+    assert exact_cover(q, index.matching(q, True), catalog_spelling=True) == candidate
+    assert exact_cover(q, [other, demo], catalog_spelling=True) is None
+    assert exact_cover(q, [candidate]) is None
+    assert exact_cover(replace(q, title="Game & Watch Gallery 4 (PS2 version)"),
+                       [candidate], catalog_spelling=True) is None
+    assert exact_cover(replace(q, edition="Special"), [candidate], catalog_spelling=True) is None
+    assert exact_cover(replace(q, title="Game & Watch Gallery 4 (fan translation)"),
+                       [candidate], catalog_spelling=True) is None
+    exact = replace(candidate, title=q.title, url="https://example.test/exact")
+    assert exact_cover(q, [candidate, exact], catalog_spelling=True) == exact
+    competing = replace(candidate, title="Game and Watch Gallery 4", url="https://example.test/other")
+    with pytest.raises(AmbiguousCover):
+        exact_cover(q, [candidate, competing], catalog_spelling=True)

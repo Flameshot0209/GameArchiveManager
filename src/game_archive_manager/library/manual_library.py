@@ -237,6 +237,28 @@ def _write(db,r):
         db.execute("DELETE FROM gam_user_collection_members WHERE collection_id=? AND game_id=?",
                    (r.collection_id,r.game_id))
 
+def _collection_schema(db, setup):
+    if not user_collections.validate_schema(db):
+        user_collections.create_schema(db)
+        extended=_snapshot(db)
+        if (not set(setup[0]) <= set(extended[0]) or
+            any(kind not in {"table","index"} or table not in user_collections.TABLE_SQL
+                for kind,_,table,_ in set(extended[0])-set(setup[0])) or
+            dict(extended[1])!={**dict(setup[1]),**{n:() for n in user_collections.TABLE_SQL}}):
+            raise RuntimeError("Collection schema creation changed existing rows")
+        return extended
+    return setup
+
+
+def _manual_audit(before, projected, r, backup, description):
+    meta={"backup_filename":backup.name,"description":description,"collection_id":r.collection_id}
+    def evidence(snapshot):
+        return {**meta,**_selected_rows(snapshot,(r.game_id,)),
+                "collection_memberships":[row for row in dict(snapshot[1]).get("gam_user_collection_members",()) if row[1]==r.game_id]}
+    return (uuid4().hex,"manual_"+r.operation,_json((r.game_id,)),
+            _json(evidence(before)),_json(evidence(projected)),datetime.now(timezone.utc).isoformat())
+
+
 def execute_manual_edit(storage,preview,*,confirmed=False):
     if confirmed is not True:
         raise PermissionError("Manual edit requires explicit confirmation")
@@ -262,22 +284,10 @@ def execute_manual_edit(storage,preview,*,confirmed=False):
             editor_storage.create_extension(db)
             setup=_snapshot(db)
             _verify_extension_creation(before,setup)
-            if r.operation=="create_collection" and not user_collections.validate_schema(db):
-                user_collections.create_schema(db)
-                extended=_snapshot(db)
-                if (not set(setup[0]) <= set(extended[0]) or
-                    any(kind not in {"table","index"} or table not in user_collections.TABLE_SQL
-                        for kind,_,table,_ in set(extended[0])-set(setup[0])) or
-                    dict(extended[1])!={**dict(setup[1]),**{n:() for n in user_collections.TABLE_SQL}}):
-                    raise RuntimeError("Collection schema creation changed existing rows")
-                setup=extended
+            if r.operation=="create_collection":
+                setup=_collection_schema(db,setup)
             projected=_projection(setup,r)
-            meta={"backup_filename":backup.name,"description":description,"collection_id":r.collection_id}
-            def evidence(snapshot):
-                return {**meta,**_selected_rows(snapshot,(r.game_id,)),
-                        "collection_memberships":[row for row in dict(snapshot[1]).get("gam_user_collection_members",()) if row[1]==r.game_id]}
-            audit=(uuid4().hex,"manual_"+r.operation,_json((r.game_id,)),
-                   _json(evidence(before)),_json(evidence(projected)),datetime.now(timezone.utc).isoformat())
+            audit=_manual_audit(before,projected,r,backup,description)
             expected=_with_audit(projected,audit)
             _write(db,r)
             _record_audit(db,audit)
@@ -292,6 +302,122 @@ def execute_manual_edit(storage,preview,*,confirmed=False):
         except BaseException:
             db.rollback()
             raise
+
+@dataclass(frozen=True)
+class ManualBatchPreview:
+    database_path: str
+    requests: tuple[ManualRequest, ...]
+    collection_id: str
+    collection_name: str
+    state_token: str
+    description: str
+
+
+def _batch_plan(db,path,requests,collection_id,collection_name):
+    if type(requests) is not tuple or not 1 <= len(requests) <= 50:
+        raise ValueError("Enter between 1 and 50 games")
+    if _text(collection_id,"collection ID")!=collection_id or _text(collection_name,"collection name")!=collection_name:
+        raise ValueError("Invalid collection request")
+    if collection_name and not collection_id:
+        raise ValueError("New collection identity required")
+    keys=set()
+    game_ids=set()
+    version_ids=set()
+    descriptions=[]
+    for r in requests:
+        if (type(r) is not ManualRequest or r.operation!="create_game" or
+            r.collection_id or r.collection_name or r.game_id in game_ids or r.version_id in version_ids):
+            raise ValueError("Invalid batch game identity")
+        description,_=_plan(db,path,r)
+        current=_title_keys(r.title,(r.platform,))
+        if current & keys:
+            raise ValueError("Duplicate titles in batch; add another console version separately")
+        keys.update(current)
+        game_ids.add(r.game_id)
+        version_ids.add(r.version_id)
+        descriptions.append(description)
+    collections=dict(user_collections.list_collections(db))
+    if collection_name:
+        if collection_id in collections or any(user_collections.name_key(n)==user_collections.name_key(collection_name)
+                                               for n in collections.values()):
+            raise ValueError("Collection already exists; select it instead")
+        label="Create collection "+collection_name
+    elif collection_id:
+        if collection_id not in collections:
+            raise ValueError("Selected collection no longer exists")
+        label="Add to collection "+collections[collection_id]
+    else:
+        label="No collection"
+    return "\n".join([f"Add {len(requests)} game(s). {label}.",*descriptions[:10]]+
+                     ([f"... and {len(requests)-10} more"] if len(requests)>10 else []))
+
+
+def preview_manual_batch(storage, games, *, collection_id="", collection_name=""):
+    path=_checked(storage)
+    if collection_id and collection_name:
+        raise ValueError("Choose an existing or new collection, not both")
+    collection_name=_text(collection_name,"collection name")
+    collection_id=str(uuid4()) if collection_name else _text(collection_id,"collection ID")
+    requests=tuple(_request("create_game",**game) for game in games)
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=10)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        description=_batch_plan(db,path,requests,collection_id,collection_name)
+        return ManualBatchPreview(str(path),requests,collection_id,collection_name,_state_token(db),description)
+
+
+def execute_manual_batch(storage, preview, *, confirmed=False):
+    """Commit all new games and their shared collection in one guarded transaction."""
+    if confirmed is not True:
+        raise PermissionError("Manual batch requires explicit confirmation")
+    if type(preview) is not ManualBatchPreview:
+        raise TypeError("An explicit manual batch preview is required")
+    path=_checked(storage)
+    if str(path)!=preview.database_path:
+        raise ValueError("Manual batch belongs to a different library")
+    with storage.advanced_admission(), closing(sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,timeout=10)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            if _state_token(db)!=preview.state_token:
+                raise ValueError("Library changed since batch review; review again")
+            if _batch_plan(db,path,preview.requests,preview.collection_id,preview.collection_name)!=preview.description:
+                raise ValueError("Manual batch changed since review")
+            before=_snapshot(db)
+            backup=_make_backup(path,storage.backups,preview.state_token,operation="manual",storage_context=storage)
+            editor_storage.create_extension(db)
+            projected=_snapshot(db)
+            _verify_extension_creation(before,projected)
+            if preview.collection_name:
+                projected=_collection_schema(db,projected)
+            operations=[]
+            for index,r in enumerate(preview.requests):
+                operations.append(r)
+                if preview.collection_id:
+                    new=index==0 and bool(preview.collection_name)
+                    operations.append(ManualRequest("create_collection" if new else "add_to_collection",r.game_id,
+                                      collection_id=preview.collection_id,collection_name=preview.collection_name if new else ""))
+            for r in operations:
+                description,changed=_plan(db,path,r)
+                if not changed:
+                    raise RuntimeError("Unexpected duplicate operation in manual batch")
+                next_projection=_projection(projected,r)
+                audit=_manual_audit(projected,next_projection,r,backup,description)
+                projected=_with_audit(next_projection,audit)
+                _write(db,r)
+                _record_audit(db,audit)
+            if _snapshot(db)!=projected:
+                raise RuntimeError("Manual batch would change unrelated library records")
+            _check(db)
+            _checked(storage)
+            storage.checked_operation_backup(backup)
+            storage.validate_projection(db,backup)
+            db.commit()
+            return tuple(r.game_id for r in preview.requests)
+        except BaseException:
+            db.rollback()
+            raise
+
 
 def valid_manual_history(operation, subjects, before_json, after_json):
     import json,re

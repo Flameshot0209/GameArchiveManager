@@ -41,6 +41,49 @@ internal static class GamLauncher
         button.FlatAppearance.MouseDownBackColor = Color.FromArgb(28, 48, 73);
     }
 
+    // WinForms ignores ForeColor when a themed control is disabled. Paint
+    // disabled text explicitly while preserving the native enabled behavior,
+    // accessibility state, and system high-contrast palette.
+    private static readonly Color DisabledWizardText = Color.FromArgb(179, 196, 217);
+
+    private sealed class WizardButton : Button
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Enabled || SystemInformation.HighContrast) { base.OnPaint(e); return; }
+            using (SolidBrush background = new SolidBrush(BackColor))
+            using (Pen border = new Pen(FlatAppearance.BorderColor))
+            {
+                e.Graphics.FillRectangle(background, ClientRectangle);
+                e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            }
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, DisabledWizardText,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    private sealed class WizardCheckBox : CheckBox
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Enabled || SystemInformation.HighContrast) { base.OnPaint(e); return; }
+            using (SolidBrush background = new SolidBrush(BackColor))
+                e.Graphics.FillRectangle(background, ClientRectangle);
+            var state = Checked
+                ? System.Windows.Forms.VisualStyles.CheckBoxState.CheckedDisabled
+                : System.Windows.Forms.VisualStyles.CheckBoxState.UncheckedDisabled;
+            Size glyph = CheckBoxRenderer.GetGlyphSize(e.Graphics, state);
+            CheckBoxRenderer.DrawCheckBox(e.Graphics,
+                new Point(0, (Height - glyph.Height) / 2), state);
+            int left = glyph.Width + 5;
+            TextRenderer.DrawText(e.Graphics, Text, Font,
+                new Rectangle(left, 0, Math.Max(0, Width - left), Height),
+                DisabledWizardText, TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
     private static bool ChooseInstallLocation(string programs, string data, out string target, out bool launchAfter, out string cloneSource)
     {
         target = null;
@@ -69,14 +112,14 @@ internal static class GamLauncher
                 ForeColor = highContrast ? SystemColors.WindowText : Color.FromArgb(239, 244, 253) };
             Button browse = new Button { Text = "Browse...", Location = new Point(494, 142), Size = new Size(91, 28) };
             bool existingData = Directory.Exists(Path.Combine(data, "GAM-data")) || File.Exists(Path.Combine(data, "GAM-data"));
-            Label library = new Label { Text = existingData ? "Existing Standard library will be preserved." : "Initial library: empty unless a Portable library is selected.",
+            Label library = new Label { Text = existingData ? "Existing Standard library is preserved; selected Portable data is merged." : "Initial library: empty unless a Portable library is selected.",
                 Location = new Point(20, 182), Size = new Size(565, 22) };
-            CheckBox clone = new CheckBox { Text = "Clone library and artwork from a closed Portable GAM",
-                Location = new Point(20, 207), Size = new Size(565, 25), Enabled = !existingData };
+            CheckBox clone = new WizardCheckBox { Text = existingData ? "Merge library and artwork from a closed Portable GAM" : "Clone library and artwork from a closed Portable GAM",
+                Location = new Point(20, 207), Size = new Size(565, 25) };
             TextBox sourcePath = new TextBox { Location = new Point(20, 238), Width = 466, ReadOnly = true, Enabled = false,
                 BackColor = location.BackColor, ForeColor = location.ForeColor };
-            Button sourceBrowse = new Button { Text = "Browse...", Location = new Point(494, 235), Size = new Size(91, 28), Enabled = false };
-            Label cloneNote = new Label { Text = "Game files, pending jobs and machine-specific settings are not copied. Close the source app first.",
+            Button sourceBrowse = new WizardButton { Text = "Browse...", Location = new Point(494, 235), Size = new Size(91, 28), Enabled = false };
+            Label cloneNote = new Label { Text = "Conflicting records stop the merge. Game files, jobs and computer settings are not copied. Close the source app first.",
                 Location = new Point(20, 267), Size = new Size(565, 37) };
             clone.CheckedChanged += (sender, e) => { sourcePath.Enabled = clone.Checked; sourceBrowse.Enabled = clone.Checked; };
             sourceBrowse.Click += (sender, e) => {
@@ -124,8 +167,6 @@ internal static class GamLauncher
                     if (!Directory.Exists(parent))
                         throw new IOException("The parent folder must already exist.");
                     if (clone.Checked) {
-                        if (existingData || Directory.Exists(Path.Combine(data, "GAM-data")) || File.Exists(Path.Combine(data, "GAM-data")))
-                            throw new IOException("Existing Standard application data cannot be overwritten.");
                         if (!Path.IsPathRooted(sourcePath.Text) || !File.Exists(Path.Combine(sourcePath.Text, "GAM-data", "layout.json")))
                             throw new IOException("Choose a Portable GAM folder containing its initialized library.");
                         selectedSource = Path.GetFullPath(sourcePath.Text);

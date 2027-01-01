@@ -24,6 +24,9 @@ LATEST_RELEASE = "https://api.github.com/repos/Flameshot0209/GameArchiveManager/
 _VERSION = re.compile(r"v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", re.ASCII)
 MAX_RELEASE_BYTES = 65536
 UPDATE_TIMEOUT_MS = 2500
+SIGNED_UPDATE_TIMEOUT_MS = 12000
+SIGNED_UPDATE_RETRY_MS = 2000
+SIGNED_UPDATE_ATTEMPTS = 2
 
 
 def application_icon() -> QIcon:
@@ -117,6 +120,7 @@ class UpdateResult:
     version: str = ""
     url: str = ""
     authenticated_release: object = None
+    detail: str = ""
 
 
 def stable_version(value):
@@ -213,11 +217,15 @@ class UpdateChecker(QObject):
 
 
 class SignedUpdateChecker(UpdateChecker):
-    """Production workspace check; a tag alone never offers an install."""
+    """Bounded nonblocking authenticated workspace lookup, with one retry."""
     def __init__(self, parent=None, *, edition, channel=None):
         super().__init__(parent)
         self.edition = edition
         self.channel = channel
+        self.attempts = 0
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.timeout.connect(self._request_safely)
 
     def start(self):
         if self._started or self._done:
@@ -226,17 +234,56 @@ class SignedUpdateChecker(UpdateChecker):
             self._complete(UpdateResult("unavailable"))
             return
         self._started = True
+        self._request_safely()
+
+    def _request_safely(self):
+        try:
+            self._request()
+        except (RuntimeError, ValueError, OSError):
+            self._retry_or_finish("request could not start")
+
+    def _request(self):
+        if self._done:
+            return
+        self.attempts += 1
+        self._payload.clear()
         request = QNetworkRequest(QUrl(self.channel.manifest_url))
         request.setRawHeader(b"Accept", b"application/json")
         request.setRawHeader(b"User-Agent", f"GameArchiveManager/{__version__}".encode("ascii"))
         request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
                              QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
-        request.setTransferTimeout(UPDATE_TIMEOUT_MS)
-        self._reply = self._manager.get(request)
-        self._reply.setReadBufferSize(MAX_RELEASE_BYTES)
-        self._reply.readyRead.connect(self._read)
-        self._reply.finished.connect(self._received)
-        self._timer.start(UPDATE_TIMEOUT_MS)
+        request.setAttribute(QNetworkRequest.Attribute.CacheLoadControlAttribute,
+                             QNetworkRequest.CacheLoadControl.AlwaysNetwork)
+        request.setTransferTimeout(SIGNED_UPDATE_TIMEOUT_MS)
+        self._reply = reply = self._manager.get(request)
+        reply.setReadBufferSize(MAX_RELEASE_BYTES)
+        reply.readyRead.connect(lambda: self._read() if self._reply is reply else None)
+        reply.finished.connect(lambda: self._received() if self._reply is reply else None)
+        self._timer.start(SIGNED_UPDATE_TIMEOUT_MS)
+
+    def _retry_or_finish(self, detail):
+        if self._done:
+            return
+        self._timer.stop()
+        reply, self._reply = self._reply, None
+        if reply is not None:
+            if reply.isRunning():
+                reply.abort()
+            reply.deleteLater()
+        if self.attempts < SIGNED_UPDATE_ATTEMPTS:
+            self._retry_timer.start(SIGNED_UPDATE_RETRY_MS)
+        else:
+            self._complete(UpdateResult("unavailable", detail=detail))
+
+    def _timeout(self):
+        self._retry_or_finish("network timeout")
+
+    def _read(self):
+        if self._done or self._reply is None:
+            return
+        self._payload.extend(bytes(self._reply.readAll()))
+        if len(self._payload) > MAX_RELEASE_BYTES:
+            self._complete(UpdateResult("unavailable", detail="response exceeded size limit"))
 
     def _received(self):
         if self._done or self._reply is None:
@@ -244,16 +291,37 @@ class SignedUpdateChecker(UpdateChecker):
         self._read()
         if self._done:
             return
-        ok = (self._reply.error() == QNetworkReply.NetworkError.NoError
-              and self._reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute) == 200)
-        result = UpdateResult("unavailable")
-        if ok:
+        status = self._reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+        error = self._reply.error()
+        if error != QNetworkReply.NetworkError.NoError or status != 200:
+            # Retry only transient network/server failures. Never accept a
+            # redirect, a signature failure or an unauthorized response.
+            detail = f"HTTP {status}" if status is not None else f"network error {error.name}"
+            if status is None or status in (408, 429, 500, 502, 503, 504):
+                self._retry_or_finish(detail)
+            else:
+                self._complete(UpdateResult("unavailable", detail=detail))
+            return
+        raw = bytes(self._payload)
+        try:
+            release = self.channel.verify(raw, current=__version__, edition=self.edition)
+        except (ValueError, TypeError, OSError):
+            # Authenticate again only to distinguish a current/older valid
+            # feed from invalid metadata; this result can never offer install.
             try:
-                release = self.channel.verify(bytes(self._payload), current=__version__, edition=self.edition)
-                result = UpdateResult("available", release.version, self.channel.notes_url, release)
+                known = self.channel.verify(raw, current="0.0.0", edition=self.edition)
+                if stable_version(known.version) <= stable_version(__version__):
+                    self._complete(UpdateResult("current", known.version))
+                    return
             except (ValueError, TypeError, OSError):
                 pass
-        self._complete(result)
+            self._complete(UpdateResult("unavailable", detail="release authentication or version validation failed"))
+            return
+        self._complete(UpdateResult("available", release.version, self.channel.notes_url, release))
+
+    def cancel(self):
+        self._retry_timer.stop()
+        super().cancel()
 
 
 def show_update_notice(window, result, install_callback=None):
@@ -281,11 +349,13 @@ def show_update_notice(window, result, install_callback=None):
     return dialog
 
 
-def start_application_update_check(window, checker=None, *, edition="standard", install_callback=None):
+def start_application_update_check(window, checker=None, *, edition="standard", install_callback=None, result_callback=None):
     """One background check after the workspace is visible; never blocks offline launch."""
     if checker is None:
         from .core.release_channel import BUNDLED_CHANNELS
         checker = SignedUpdateChecker(window, edition=edition, channel=BUNDLED_CHANNELS.get(edition))
+    if result_callback is not None:
+        checker.finished.connect(lambda result: result_callback(result, checker))
     if install_callback is None:
         checker.finished.connect(lambda result: show_update_notice(window, result))
     else:
@@ -296,7 +366,10 @@ def start_application_update_check(window, checker=None, *, edition="standard", 
         try:
             checker.start()
         except (RuntimeError, OSError, ValueError):
-            checker.cancel()
+            if isinstance(checker, SignedUpdateChecker):
+                checker._complete(UpdateResult("unavailable", detail="update check could not start"))
+            else:
+                checker.cancel()
     QTimer.singleShot(0, begin)
     return checker
 

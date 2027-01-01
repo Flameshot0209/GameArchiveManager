@@ -94,6 +94,7 @@ class RecordDeletionResult:
 # policy may also detach exact registration evidence without touching files.
 _IMPORT_FIELDS = {
     "physical_copies": ("version_id", "owner", "quantity"),
+    "game_title_aliases": ("id", "game_id", "source_title", "platform", "created_at"),
     "digital_records": ("version_id", "origin", "file_path", "size_bytes", "sha256",
                         "verified_at", "archived_at", "hash_matched"),
     "digital_events": ("event_id", "version_id", "origin", "recorded_at", "file_path",
@@ -108,7 +109,7 @@ _IMPORT_FIELDS = {
                                 "archive_package", "raw_cells_json", "imported_at"),
 }
 _IMPORT_KEYS = {"physical_copies": 2, "digital_records": 1, "digital_events": 1, "spreadsheet_import_rows": 3,
-                "digital_file_manifests": 1, "existing_archive_locations": 1}
+                "digital_file_manifests": 1, "existing_archive_locations": 1, "game_title_aliases": 1}
 
 
 def _import_history_digest(history):
@@ -128,6 +129,10 @@ def _detachable_import_history(db, table_names, removed_ids, game_id, whole, arc
             continue
         predicate = f"version_id IN ({marks})"
         args = removed_ids
+        if table == "game_title_aliases":
+            if not archive_policy or not whole:
+                continue
+            predicate, args = "game_id=?", (game_id,)
         if table == "spreadsheet_import_rows" and whole:
             predicate = "game_id=? OR " + predicate
             args = (game_id, *args)
@@ -136,7 +141,14 @@ def _detachable_import_history(db, table_names, removed_ids, game_id, whole, arc
             continue
         if tuple(r[1] for r in db.execute(f'PRAGMA table_info("{table}")')) != fields:
             continue  # Retain the normal dependency blocker for unfamiliar schema.
-        if table == "physical_copies":
+        if table == "game_title_aliases":
+            from .title_aliases import validate_alias_schema
+            allowed = validate_alias_schema(db) and all(
+                isinstance(r[0], str) and bool(r[0]) and r[1] == game_id
+                and isinstance(r[2], str) and bool(r[2].strip())
+                and isinstance(r[3], str) and isinstance(r[4], str) and bool(r[4])
+                for r in rows)
+        elif table == "physical_copies":
             # A physical holding is catalog metadata only. Preserve the exact
             # owner, quantity and stable version ID in the reviewed backup.
             allowed = archive_policy and all(
@@ -171,6 +183,50 @@ def _detachable_import_history(db, table_names, removed_ids, game_id, whole, arc
         if allowed:
             result.append((table, rows))
     return tuple(result)
+
+
+def _valid_basic_editor_history(operation, subjects, old, new):
+    """Allow only historical single-game title/alias operations, not merges or decisions."""
+    if operation not in ("rename", "add_alias") or len(subjects) != 1:
+        return False
+    try:
+        import re
+        before, after = json.loads(old), json.loads(new)
+        if type(before) is not dict or type(after) is not dict:
+            return False
+        def text(value, *, empty=False):
+            return isinstance(value, str) and chr(0) not in value and (empty or bool(value.strip()))
+        if operation == "add_alias":
+            return (before == {} and set(after) == {"source_title", "platform"}
+                    and text(after["source_title"]) and text(after["platform"], empty=True))
+        if (set(before) != {"title"} or set(after) not in (
+                {"title", "remember_old_title"}, {"title", "remember_old_title", "linked_artwork"})
+                or not text(before["title"]) or not text(after["title"])
+                or before["title"] == after["title"] or type(after["remember_old_title"]) is not bool):
+            return False
+        if "linked_artwork" not in after:
+            return True
+        history = after["linked_artwork"]
+        if after["remember_old_title"] is not True or type(history) is not list or not history:
+            return False
+        seen = set()
+        for row in history:
+            if (type(row) is not dict or set(row) != {"version", "revision", "image_sha256",
+                    "source_sha256", "source_label", "recorded_at"} or type(row["revision"]) is not int
+                    or row["revision"] < 1 or not text(row["source_label"]) or not text(row["recorded_at"])
+                    or any(not isinstance(row[k],str) or not re.fullmatch(r"[0-9a-f]{64}",row[k])
+                           for k in ("image_sha256","source_sha256"))):
+                return False
+            version = row["version"]
+            if (type(version) is not dict or set(version) != {"version_id","game_id","title","platform","edition"}
+                    or version["game_id"] != subjects[0] or not text(version["version_id"])
+                    or version["version_id"] in seen or not text(version["title"])
+                    or not text(version["platform"]) or not text(version["edition"],empty=True)):
+                return False
+            seen.add(version["version_id"])
+        return True
+    except (ValueError, TypeError, KeyError):
+        return False
 
 
 def _preview(db, path, game_id, version_id, replacement, application_policy=False, archive_policy=False):
@@ -243,7 +299,7 @@ def _preview(db, path, game_id, version_id, replacement, application_policy=Fals
     else:
         count("spreadsheet_import_rows", "game_id=? OR " + owned, (game_id, game_id),
               preserve="spreadsheet_import_rows" in detachable)
-    count("game_title_aliases", "game_id=?", (game_id,))
+    count("game_title_aliases", "game_id=?", (game_id,), preserve="game_title_aliases" in detachable)
     count("gam_editor_separate", "game_a=? OR game_b=?", (game_id, game_id))
     count("gam_editor_deferred_subjects", "game_id=?", (game_id,))
     count("gam_user_collection_members", "game_id=?", (game_id,), preserve=application_policy)
@@ -260,7 +316,9 @@ def _preview(db, path, game_id, version_id, replacement, application_policy=Fals
                     not isinstance(gid, str) or not gid.strip() for gid in parsed):
                 raise ValueError("Invalid saved audit subjects; review required.")
             audit_count += game_id in parsed
-            protected_audits += game_id in parsed and not valid_manual_history(operation,parsed,old,new)
+            protected_audits += game_id in parsed and not (
+                valid_manual_history(operation,parsed,old,new)
+                or (archive_policy and _valid_basic_editor_history(operation, parsed, old, new)))
         if protected_audits:
             block("audit_history", "Existing identity-changing editor history involves this identity; removal blocked.")
     dependencies.append(TransferDependency("gam_editor_audit", game_id, audit_count))

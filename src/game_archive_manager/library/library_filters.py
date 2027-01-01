@@ -22,7 +22,9 @@ def collection_memberships(db, *, game_id=None):
             result.setdefault(gid, []).append(name)
     from .user_collections import memberships
     for gid, _, name in memberships(db,game_id=game_id):
-        result.setdefault(gid, []).append(name + " (personal)")
+        names = result.setdefault(gid, [])
+        if name not in names:
+            names.append(name)
     return result
 
 def facets(game, active_downloads=(), *, editor=False):

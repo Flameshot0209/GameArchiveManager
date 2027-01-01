@@ -68,7 +68,7 @@ def read_personal_tree(path):
                 LEFT JOIN game_versions v ON v.game_id=g.id AND v.is_preferred=1
                 WHERE m.collection_id=? ORDER BY g.title COLLATE NOCASE,g.id
                 """,(cid,))]
-            groups.append({"id":cid,"name":name+" (personal)","platform":"All",
+            groups.append({"id":cid,"name":name,"platform":"All",
                            "evidence":"personal collection","storage_relationship":"No shared archive implied",
                            "children":children,"personal":True})
         return tuple(groups)

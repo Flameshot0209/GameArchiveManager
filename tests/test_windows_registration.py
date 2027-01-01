@@ -204,6 +204,7 @@ def test_registered_uninstall_preflights_before_removing_data(tmp_path, monkeypa
             with pytest.raises(ValueError):
                 m._uninstall_registered_standard(root, parent, remove_data=True, programs=programs)
         else:
+            (root/".gam-session-blupphdn"/"Microsoft"/"Windows"/"Caches").mkdir(parents=True)
             m._uninstall_registered_standard(root, parent, remove_data=failure is None, programs=programs)
         assert external.read_bytes() == b"keep the game"
         if failure and failure != "application_only":

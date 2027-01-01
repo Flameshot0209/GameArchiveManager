@@ -2,10 +2,12 @@
 
 import sys
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +41,11 @@ class MainWindow(QMainWindow):
         self.application_acquisition_session = application_acquisition_session
         self.portable_creation_request = None
         self.library_sync_request = None
+        self._shutdown_pending = False
+        self._shutdown_prompt = False
+        self._shutdown_timer = QTimer(self)
+        self._shutdown_timer.setSingleShot(True)
+        self._shutdown_timer.timeout.connect(self.close)
         self.application_library_view = None
         self.acquisition_workspace = None
         self.generated_library_placement = None
@@ -93,11 +100,12 @@ class MainWindow(QMainWindow):
             if generated_acquisition_mode else
             "Generated library placement only — no production database or installation"
             if self.generated_library_placement is not None else
-            "Development build v0.1.1 - Master Library foundation"
+            f"Development build v{__version__} - Master Library foundation"
         )
 
         self.setStyleSheet("""
-            QMainWindow, QWidget#mainContent {
+            QMainWindow,
+    QMessageBox, QWidget#mainContent {
                 background-color: #191e25;
             }
 
@@ -118,24 +126,61 @@ class MainWindow(QMainWindow):
             from .library.application_theme import apply_application_theme
             apply_application_theme(self)
 
+    def _wait_to_close(self, event, message):
+        self.statusBar().showMessage(message)
+        self._shutdown_pending = True
+        self.centralWidget().setEnabled(False)
+        event.ignore()
+        self._shutdown_timer.start(150)
+
     def closeEvent(self, event):
         if self.application_acquisition_session is not None:
             session = self.application_acquisition_session
-            session.artwork_pipeline.request_stop()
-            if session.artwork_pipeline.active_handler():
-                self.statusBar().showMessage("Finishing current artwork retrieval; close again when stopped.")
-                event.ignore()
-                return
-            if session.pipeline.worker_state() != "stopped":
-                session.pipeline.request_stop()
-                self.statusBar().showMessage("Finishing active acquisition work; close again when stopped.")
-                event.ignore()
-                return
             panel = self.application_library_view.connected_panel
-            if not panel._close_retained_cleanup() or not panel._close_media_setup() or not panel._close_conversion() or not panel._close_legacy_cleanup() or not panel._close_archive_migration() or not panel._close_existing_archive() or not panel._close_tool_discovery():
-                self.statusBar().showMessage("Stopping active discovery or verification; close again when finished.")
+            if self._shutdown_prompt:
                 event.ignore()
                 return
+            if not self._shutdown_pending:
+                artwork = session.artwork_pipeline.active_handler()
+                acquisition = session.pipeline.active_handler()
+                reviews = any(getattr(getattr(panel, name, None), "_job", None) is not None
+                              for name in ("retained_cleanup_panel", "media_setup_panel",
+                                           "conversion_panel", "legacy_cleanup_panel",
+                                           "archive_migration_panel", "existing_archive_panel",
+                                           "tool_discovery_panel"))
+                if artwork or acquisition or reviews:
+                    self._shutdown_prompt = True
+                    try:
+                        answer = QMessageBox.question(
+                            self, "Finish work and close GAM?",
+                            "GAM is currently working. Finish the current artwork or acquisition attempt, "
+                            "safely stop ongoing operations and close automatically? "
+                            "Pending artwork will resume next time GAM opens.",
+                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                            QMessageBox.StandardButton.Cancel)
+                    finally:
+                        self._shutdown_prompt = False
+                    if answer != QMessageBox.StandardButton.Yes:
+                        # Cancel a deferred cross-edition operation as well; it
+                        # must not unexpectedly execute on a later ordinary exit.
+                        if self.portable_creation_request is not None and panel.portable_creation_panel is not None:
+                            panel.portable_creation_panel._cancel()
+                        if self.library_sync_request is not None and panel.library_sync_panel is not None:
+                            panel.library_sync_panel._cancel()
+                        event.ignore()
+                        return
+                self._shutdown_pending = True
+                panel._application_timer.stop()
+                session.shutdown_requested = True
+                session.artwork_pipeline.request_stop()
+                session.pipeline.request_stop()
+            if session.artwork_pipeline.active_handler() or session.pipeline.active_handler():
+                self._wait_to_close(event, "Finishing current work; GAM will close automatically.")
+                return
+            if not panel._close_retained_cleanup() or not panel._close_media_setup() or not panel._close_conversion() or not panel._close_legacy_cleanup() or not panel._close_archive_migration() or not panel._close_existing_archive() or not panel._close_tool_discovery():
+                self._wait_to_close(event, "Stopping discovery or verification; GAM will close automatically.")
+                return
+            self._shutdown_timer.stop()
             panel._application_timer.stop()
             panel._close_artwork_review()
             panel._close_sandbox()

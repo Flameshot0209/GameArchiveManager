@@ -153,10 +153,11 @@ def _package_ids(members):
     return ids
 
 
-def _protect_local_jobs(target, source):
+def _protect_local_jobs(target, source, *, additive=False):
     from .standard_data_removal import _sqlite
     from ..library.legacy_cleanup import receipts
     protected = set()
+    exact_acquisition = set()
     target_versions,source_versions=_version_ids(target),_version_ids(source)
     for name in ("acquisition.sqlite3","artwork.sqlite3"):
         path = target.directory("queues") / name
@@ -175,6 +176,8 @@ def _protect_local_jobs(target, source):
                         raise ValueError("Source changes retained artwork history linked to a removed local version")
                 else:
                     protected.add(vid)
+                    if name=="acquisition.sqlite3":
+                        exact_acquisition.add(vid)
                 request = json.loads(raw)
                 if type(request) is not dict:
                     raise ValueError("Unrecognized local queue request")
@@ -186,6 +189,7 @@ def _protect_local_jobs(target, source):
                     if vid not in members:
                         raise ValueError("Local package job leader is missing")
                     protected.update(members)
+                    exact_acquisition.update(members)
     profile = target.root / "acquisition-profile.json"
     if _exists(profile):
         from ..library.application_profiles import _read_json
@@ -197,16 +201,34 @@ def _protect_local_jobs(target, source):
                 raise ValueError("Local source profile needs review before synchronization")
             if entry.get("version_id"):
                 protected.add(entry["version_id"])
+                exact_acquisition.add(entry["version_id"])
             if entry.get("package_members"):
-                protected.update(_package_ids(entry["package_members"]))
+                members=_package_ids(entry["package_members"])
+                protected.update(members)
+                exact_acquisition.update(members)
     if any(status != "Exact partial deleted; replacement queued" for _,_,status,_,_ in receipts(target)):
         raise ValueError("Resolve unfinished local legacy cleanup approvals before synchronization")
-    if protected and _protected_state(target,protected) != _protected_state(source,protected):
-        raise ValueError("Source changes a version linked to local queue history or an exact acquisition profile. "
-                         "Resolve that evidence before synchronization; no local work was changed.")
+    if protected:
+        before,after=_protected_state(target,protected),_protected_state(source,protected)
+        if additive:
+            # Artwork workers recheck existing verified assignments before any
+            # network operation. Appended cover history is safe for stopped
+            # jobs; the previous identity/revisions and acquisition bindings
+            # must still survive. Standalone artwork jobs do not depend on
+            # archive evidence, but acquisition jobs and exact profiles do.
+            changed=any(
+                before[vid][0]!=after[vid][0]
+                or not set(before[vid][3])<=set(after[vid][3])
+                or (vid in exact_acquisition and before[vid][1:3]!=after[vid][1:3])
+                for vid in protected)
+        else:
+            changed=before!=after
+        if changed:
+            raise ValueError("Source changes a version linked to local queue history or an exact acquisition profile. "
+                             "Resolve that evidence before synchronization; no local work was changed.")
 
 
-def _prepare(source, target, stage, doc, baseline):
+def _prepare(source, target, stage, doc, baseline, *, merge=False):
     from .standard_data_removal import _plan
     # Validate both directories against the application's recognized data shapes.
     _plan(target,library_artwork_only=True)
@@ -218,19 +240,38 @@ def _prepare(source, target, stage, doc, baseline):
     for name in _NAMES:
         (new_root/name).mkdir()
     new = ApplicationLayout(new_root,target.mode,target.layout_id)
-    _copy_exact(source.library_database(),new.library_database())
-    _library(new.library_database())
-    art=source.artwork_directory()/_FILENAME
-    if _exists(art):
-        out=new.artwork_directory()/_FILENAME
-        _copy_exact(art,out)
-        _artwork(out,source.layout_id,rebind=target.layout_id)
-        _artwork(out,target.layout_id)
-    _copy_recovery(source,new)
-    baseline["peers"][source.layout_id]={"generation":doc["generation"],"state":doc["source_state"]}
-    _write(new.directory("library")/"sync-baselines.json",baseline)
-    if read_baselines(new) != baseline or logical_state(new) != doc["source_state"]:
-        raise ValueError("Staged sync differs from the verified source")
+    if merge:
+        from .library_merge import merge_database, merge_artwork
+        _copy_exact(target.library_database(),new.library_database())
+        gmap,vmap=merge_database(source.library_database(),new.library_database())
+        merge_artwork(source,target,new,gmap,vmap)
+        # Preserve target's prior cover-replacement backups exactly.
+        for entry in target.artwork_directory().iterdir():
+            if entry.name!=_FILENAME:
+                _copy_exact(entry,new.artwork_directory()/entry.name)
+        _copy_recovery(target,new)
+        _copy_recovery(source,new,merge=True)
+        _protect_local_jobs(target,new,additive=True)
+        # A divergent result is not a common ancestor. Keep prior relationship
+        # evidence untouched until both logical states actually match.
+        doc["result_state"]=logical_state(new)
+        if doc["result_state"]==doc["source_state"]:
+            baseline["peers"][source.layout_id]={"generation":doc["generation"],"state":doc["source_state"]}
+    else:
+        _copy_exact(source.library_database(),new.library_database())
+        _library(new.library_database())
+        art=source.artwork_directory()/_FILENAME
+        if _exists(art):
+            out=new.artwork_directory()/_FILENAME
+            _copy_exact(art,out)
+            _artwork(out,source.layout_id,rebind=target.layout_id)
+            _artwork(out,target.layout_id)
+        _copy_recovery(source,new)
+        baseline["peers"][source.layout_id]={"generation":doc["generation"],"state":doc["source_state"]}
+    if baseline["peers"] or (target.directory("library")/"sync-baselines.json").exists():
+        _write(new.directory("library")/"sync-baselines.json",baseline)
+    if read_baselines(new)!=baseline or logical_state(new)!=doc.get("result_state",doc["source_state"]):
+        raise ValueError("Staged sync differs from the verified library result")
     _plan(new,library_artwork_only=True)
     doc["new"]={name:_evidence(new_root/name) for name in _NAMES}
     _write(stage/_PLAN,doc)
@@ -238,8 +279,41 @@ def _prepare(source, target, stage, doc, baseline):
         (stage/name).mkdir()
 
 
-def pull_library(source_parent, source_mode, target_parent, target_mode, *, confirmed=False):
-    """Pull only a verified fast-forward. Return (outcome, optional recovery folder)."""
+def _remove_verified_noop_stage(stage,doc):
+    from .standard_data_removal import _plan
+    new=_marker(stage/"new",doc["mode"])
+    old=_marker(stage/"old",doc["mode"])
+    if new.layout_id!=doc["layout_id"] or old.layout_id!=doc["layout_id"]:
+        raise ValueError("Staged no-op identity changed")
+    files,dirs=_plan(new,library_artwork_only=True)
+    if any(_evidence(new.root/name)!=doc["new"][name] for name in _NAMES):
+        raise ValueError("Staged no-op evidence changed")
+    from .package_maintenance import _digest
+    for name,digest in files.items():
+        path=check_path(new.root/name,file=True)
+        if _digest(path)!=digest:
+            raise ValueError("Staged no-op file changed")
+        path.unlink()
+    for name in sorted(dirs,key=lambda n:n.count("/"),reverse=True):
+        check_path(new.root/name).rmdir()
+    new.root.rmdir()
+    if {p.name for p in old.root.iterdir()}!={"layout.json"}:
+        raise ValueError("Unexpected staged rollback content")
+    check_path(old.root/"layout.json",file=True).unlink()
+    old.root.rmdir()
+    if check_path(stage/_PLAN,file=True).read_bytes()!=canonical(doc):
+        raise ValueError("Staged plan changed")
+    (stage/_PLAN).unlink()
+    for name in ("commit-ready","rollback-ready"):
+        check_path(stage/name).rmdir()
+    stage.rmdir()
+
+
+def pull_library(source_parent, source_mode, target_parent, target_mode, *, confirmed=False,
+                 merge=False, before_publish=None):
+    """Publish a verified fast-forward or an explicitly additive merge."""
+    if before_publish is not None and (not merge or not callable(before_publish)):
+        raise ValueError("Installation callback requires additive merge")
     if confirmed is not True:
         raise PermissionError("Explicit cross-edition synchronization confirmation required")
     if {source_mode,target_mode} != {"standard","portable"}:
@@ -254,20 +328,32 @@ def pull_library(source_parent, source_mode, target_parent, target_mode, *, conf
         target=ApplicationLayout._open(target_parent/"GAM-data",target_mode,create=False)
         require_no_pending_sync(source)
         status,source_state,target_state,best=compare_for_pull(source,target)
-        if status != "fast-forward":
+        if status=="same" or not merge and status!="fast-forward":
+            if before_publish is not None:
+                before_publish()
             return status,None
-        _protect_local_jobs(target,source)
-        generation=best["generation"]+1
+        if not merge:
+            _protect_local_jobs(target,source)
+        generation=best["generation"]+1 if best else 2
         if generation >= 2**63:
             raise ValueError("Sync relationship generation limit reached")
         transaction=uuid4().hex
         stage=target_parent/(".gam-sync-stage-"+transaction)
-        doc={"format":1,"layout_id":target.layout_id,"mode":target.mode,"transaction":transaction,
+        doc={"format":2 if merge else 1,"layout_id":target.layout_id,"mode":target.mode,"transaction":transaction,
              "source_id":source.layout_id,"source_state":source_state,"old_state":target_state,
              "generation":generation,"old":{name:_evidence(target.root/name) for name in _NAMES}}
-        _prepare(source,target,stage,doc,read_baselines(target))
+        _prepare(source,target,stage,doc,read_baselines(target),merge=merge)
         if logical_state(source) != source_state or logical_state(target) != target_state:
             raise ValueError("Source or target changed before synchronization; staged evidence retained")
+        if before_publish is not None:
+            before_publish()
+            if logical_state(source)!=source_state or logical_state(target)!=target_state:
+                raise ValueError("Library changed during installation; staged evidence retained")
+        # A semantic no-op with identical complete staged directory evidence
+        # needs no publication; remove only the explicitly verified stage.
+        if merge and doc["old"]==doc["new"]:
+            _remove_verified_noop_stage(stage,doc)
+            return "same",None
         history=target.root/_HISTORY
         if not _exists(history):
             history.mkdir()
@@ -280,7 +366,7 @@ def pull_library(source_parent, source_mode, target_parent, target_mode, *, conf
             for name in _NAMES:
                 _move(target.root/name,txn/"old"/name)
                 _move(txn/"new"/name,target.root/name)
-            if _states(target,txn,doc) != dict.fromkeys(_NAMES,2) or logical_state(target) != source_state:
+            if _states(target,txn,doc) != dict.fromkeys(_NAMES,2) or logical_state(target) != doc.get("result_state",source_state):
                 raise ValueError("Published library or artwork verification failed")
             _move(txn/"commit-ready",txn/"committed")
         except Exception:
@@ -288,4 +374,4 @@ def pull_library(source_parent, source_mode, target_parent, target_mode, *, conf
             if not _exists(txn/"committed"):
                 _rollback(target,txn,doc)
             raise
-        return "updated",txn/"old"
+        return ("merged" if merge else "updated"),txn/"old"

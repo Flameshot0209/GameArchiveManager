@@ -36,10 +36,10 @@ def test_add_preference_collection_and_backups(lab):
     assert not apply(storage,"set_preferred",game_id=created.game_id,version_id=second.version_id).changed
     collection=apply(storage,"create_collection",game_id=created.game_id,collection_name="Favorites")
     other=apply(storage,"create_collection",game_id=created.game_id,collection_name="Adventure")
-    assert set(LibraryGridAdapter(storage.database).load()[0]["collections"])=={"Favorites (personal)","Adventure (personal)"}
+    assert set(LibraryGridAdapter(storage.database).load()[0]["collections"])=={"Favorites","Adventure"}
     assert not apply(storage,"add_to_collection",game_id=created.game_id,collection_id=other.collection_id).changed
     apply(storage,"remove_from_collection",game_id=created.game_id,collection_id=collection.collection_id)
-    assert LibraryGridAdapter(storage.database).load()[0]["collections"]==["Adventure (personal)"]
+    assert LibraryGridAdapter(storage.database).load()[0]["collections"]==["Adventure"]
     assert len(storage.operations)==6
     for path in storage.operations: storage.checked_operation_backup(path)
 
@@ -173,7 +173,7 @@ def test_personal_collection_lifecycle_guards_and_evidence(lab):
     assert set(plan.members)=={a.game_id,b.game_id}
     assert execute_collection_change(storage,plan,confirmed=True)
     records=LibraryGridAdapter(storage.database).load()
-    assert all("Renamed (personal)" in g["collections"] for g in records)
+    assert all("Renamed" in g["collections"] for g in records)
     delete=preview_collection_change(storage,coll.collection_id)
     assert execute_collection_change(storage,delete,confirmed=True)
     assert len(db.list_games())==2
@@ -450,3 +450,86 @@ def test_explicit_record_removal_recovers_physical_holding_and_keeps_sibling(tmp
             assert set(db.execute("SELECT * FROM physical_copies"))=={
                 (vid,"Owner One",3),(vid,"Owner Two",1),(other,"Owner One",2)}
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+def test_renamed_game_removal_retains_alias_and_audit_and_restores(lab):
+    from game_archive_manager.library.editor_rename import LibraryTitleEditor
+    storage, db = lab
+    gid = db.create_game("Old Name", "PS2")
+    service = LibraryTitleEditor(storage.database, storage.backups, development_mode=True, storage_context=storage)
+    assert service.rename_game(gid, "Corrected Name", confirmed=True).changed
+    assert service.add_source_alias(gid, "Second Label", platform="PS2", confirmed=True).changed
+    with sqlite3.connect(storage.database) as con:
+        audits = tuple(con.execute("SELECT * FROM gam_editor_audit ORDER BY rowid"))
+        aliases = tuple(con.execute("SELECT * FROM game_title_aliases ORDER BY id"))
+    plan = preview_record_deletion(storage.database, gid, application_policy=True, archive_policy=True)
+    assert plan.eligible_for_further_review, plan.as_text()
+    assert dict(plan.detached_import_history)["game_title_aliases"] == aliases
+    result = execute_record_deletion(storage.database, storage.backups, plan, confirmed=True,
+                                     development_mode=True, storage_context=storage)
+    with sqlite3.connect(storage.database) as con:
+        assert tuple(con.execute("SELECT * FROM gam_editor_audit ORDER BY rowid"))[:len(audits)] == audits
+        assert not tuple(con.execute("SELECT * FROM game_title_aliases"))
+    assert not db.list_games()
+    preview = preview_record_restoration(storage.database,result.backup_path,result.audit_id)
+    execute_record_restoration(storage.database, storage.backups, preview, confirmed=True,
+                               development_mode=True, storage_context=storage)
+    assert db.list_games()[0]["id"] == gid
+    with sqlite3.connect(storage.database) as con:
+        assert tuple(con.execute("SELECT * FROM game_title_aliases ORDER BY id")) == aliases
+        assert tuple(con.execute("SELECT * FROM gam_editor_audit ORDER BY rowid"))[:len(audits)] == audits
+
+
+def test_renamed_game_restoration_refuses_reused_alias(lab):
+    from game_archive_manager.library.editor_rename import LibraryTitleEditor
+    storage, db = lab
+    gid = db.create_game("Old Label", "PS2")
+    service = LibraryTitleEditor(storage.database, storage.backups, development_mode=True, storage_context=storage)
+    assert service.rename_game(gid, "New Label", confirmed=True).changed
+    plan = preview_record_deletion(storage.database, gid, application_policy=True, archive_policy=True)
+    result = execute_record_deletion(storage.database, storage.backups, plan, confirmed=True,
+                                     development_mode=True, storage_context=storage)
+    db.create_game("Old Label", "PS3")
+    with pytest.raises(ValueError,match="competing source alias"):
+        preview_record_restoration(storage.database,result.backup_path,result.audit_id)
+
+def test_batch_new_existing_collection_and_atomic_backup(lab):
+    from game_archive_manager.library.manual_library import preview_manual_batch,execute_manual_batch
+    storage,db=lab
+    rows=[dict(title="Batch One",platform="PlayStation 2"),dict(title="Batch Two",platform="GBA")]
+    plan=preview_manual_batch(storage,rows,collection_name="Series")
+    with pytest.raises(PermissionError):
+        execute_manual_batch(storage,plan)
+    ids=execute_manual_batch(storage,plan,confirmed=True)
+    assert len(ids)==2 and len(storage.operations)==1
+    assert {r["title"]:r["collections"] for r in LibraryGridAdapter(storage.database).load()}=={
+        "Batch One":["Series"],"Batch Two":["Series"]}
+    storage.checked_operation_backup(next(iter(storage.operations)))
+    other=preview_manual_batch(storage,[dict(title="Batch Three",platform="DS")],collection_id=plan.collection_id)
+    third,=execute_manual_batch(storage,other,confirmed=True)
+    assert len(storage.operations)==2
+    assert LibraryGridAdapter(storage.database).load(game_id=third)[0]["collections"]==["Series"]
+    deletion=preview_record_deletion(storage.database,ids[0],application_policy=True,archive_policy=True)
+    assert deletion.eligible_for_further_review
+
+
+def test_batch_duplicate_stale_and_fault_rollback(lab,monkeypatch):
+    from game_archive_manager.library import manual_library as manual
+    storage,db=lab
+    rows=[dict(title="One",platform="GBA"),dict(title="Two",platform="DS")]
+    with pytest.raises(ValueError,match="Duplicate"):
+        manual.preview_manual_batch(storage,[rows[0],dict(title="One (GBA version)",platform="GBA")])
+    plan=manual.preview_manual_batch(storage,rows)
+    db.create_game("Intervening","Wii")
+    with pytest.raises(ValueError,match="changed since"):
+        manual.execute_manual_batch(storage,plan,confirmed=True)
+    plan=manual.preview_manual_batch(storage,rows,collection_name="Series")
+    original=manual._write
+    def fault(db,request):
+        original(db,request)
+        if request.operation=="add_to_collection":
+            raise RuntimeError("simulated failure")
+    monkeypatch.setattr(manual,"_write",fault)
+    with pytest.raises(RuntimeError,match="simulated failure"):
+        manual.execute_manual_batch(storage,plan,confirmed=True)
+    assert [row["title"] for row in db.list_games()]==["Intervening"]
+    assert not LibraryGridAdapter(storage.database).load()[0].get("collections")
